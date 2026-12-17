@@ -78,16 +78,14 @@ _G.ESPSettings = {
    OutlineTrans = 0,
 }
 
-local TRAIL_MAX_POINTS = 18
-local TRAIL_MAX_SEGMENTS = TRAIL_MAX_POINTS - 1
-local TRAIL_LIFETIME = 1.6
-local TRAIL_MIN_STEP = 1.2
-
 local BOX_EDGES = {
    {1,2},{2,4},{4,3},{3,1},
    {5,6},{6,8},{8,7},{7,5},
    {1,5},{2,6},{3,7},{4,8},
 }
+
+local MAX_TRAIL_LINES = 20
+local TRAIL_LIFETIME = 1.5
 
 local function GetBoxPoints(cam, cframe, size)
    local x, y, z = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
@@ -222,20 +220,8 @@ local function AttachHeadTag(player)
    end)
 end
 
--- [ DEFAULT ROBLOX HEALTH BAR OVERRIDE CACHE ]
-local origHealthDisplay = setmetatable({}, { __mode = "k" })
-
-local function RestoreDefaultHealthBars()
-   for hum, orig in pairs(origHealthDisplay) do
-      if hum and hum.Parent then
-         hum.HealthDisplayType = orig
-      end
-   end
-   table.clear(origHealthDisplay)
-end
-
 -- [ ESP DRAWING STORAGE ]
-local ESPObjects = {} -- [Player] = { lines, lookLine, hpBg, hpBar, nameText, trailLines, positions, lastChar }
+local ESPObjects = {} -- [Player] = { lines, lookLine, hpBg, hpBar, nameText, trailLines, positions }
 
 local function CreateESPData(player)
    if player == LP or ESPObjects[player] then return end
@@ -262,11 +248,13 @@ local function CreateESPData(player)
       local hpBg = Drawing.new("Line")
       hpBg.Thickness = 5
       hpBg.Color = Color3.new(0, 0, 0)
+      hpBg.ZIndex = 1
       hpBg.Visible = false
       data.hpBg = hpBg
 
       local hpBar = Drawing.new("Line")
       hpBar.Thickness = 3
+      hpBar.ZIndex = 2
       hpBar.Visible = false
       data.hpBar = hpBar
 
@@ -280,9 +268,9 @@ local function CreateESPData(player)
       txt.Visible = false
       data.nameText = txt
 
-      for i = 1, TRAIL_MAX_SEGMENTS do
+      for i = 1, MAX_TRAIL_LINES do
          local tl = Drawing.new("Line")
-         tl.Thickness = 1.5
+         tl.Thickness = 2
          tl.Transparency = 1
          tl.Visible = false
          data.trailLines[i] = tl
@@ -324,7 +312,6 @@ local function GetViewerOrigin(cam)
    return (lpRoot and lpRoot.Position) or cam.CFrame.Position
 end
 
--- Track VM original transparencies so restoring to 0 doesn't unhide invisible parts
 local vmOrigTrans = setmetatable({}, { __mode = "k" })
 
 local function RestoreViewmodelTrans()
@@ -336,12 +323,10 @@ local function RestoreViewmodelTrans()
    table.clear(vmOrigTrans)
 end
 
--- Track world restore states so we don't overwrite native game lighting/zoom/FOV every frame
 local appliedFullbright = false
 local appliedNoFog = false
 local appliedThirdPerson = false
 local appliedVM = false
-local appliedHealthHide = false
 
 -- [ UNIFIED RENDER LOOP ]
 local mainRenderConn = RunService.RenderStepped:Connect(function()
@@ -349,16 +334,15 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
    if not cam then return end
 
    local S = _G.ESPSettings
-   local now = os.clock()
 
    -- 1. Rainbow color tick
    if S.Rainbow then
-      local color = Color3.fromHSV((now * 0.2) % 1, 1, 1)
+      local color = Color3.fromHSV((os.clock() * 0.2) % 1, 1, 1)
       S.BoxColor = color
       S.FillColor = color
    end
 
-   -- 2. World & Local overrides (apply only when active, restore once when off)
+   -- 2. World & Local overrides
    if S.Fullbright then
       Lighting.Ambient = Color3.new(1, 1, 1)
       Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
@@ -416,13 +400,6 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
       appliedVM = false
    end
 
-   -- Restore Roblox's default overhead health bars if our Dynamic Health Bar was turned off
-   local hideDefaultHealth = (S.Enabled and S.HealthBars)
-   if not hideDefaultHealth and appliedHealthHide then
-      RestoreDefaultHealthBars()
-      appliedHealthHide = false
-   end
-
    -- 3. Crosshair update
    if CrosshairGui then
       CrosshairGui.Enabled = S.Crosshair
@@ -432,7 +409,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
       end
    end
 
-   -- 4. Update Head Tags (handles dynamic distance display if Show Distance is on)
+   -- 4. Update Head Tags
    local viewerOrigin = GetViewerOrigin(cam)
    if S.HeadTags then
       for userId, entry in pairs(TagEntries) do
@@ -458,6 +435,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
    end
 
    -- 5. Unified ESP Loop
+   local now = os.clock()
    for player, data in pairs(ESPObjects) do
       local char = player.Character
       local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -470,7 +448,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
          data.lastChar = char
       end
 
-      -- Cartoon Outline (Destroy when off/dead to respect Roblox's 31-Highlight engine cap)
+      -- Cartoon Outline
       if S.Enabled and S.Outline and char and alive then
          local hl = char:FindFirstChild("EliteHighlight")
          if not hl then
@@ -495,61 +473,50 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
          continue
       end
 
-      -- Hide old/default Roblox overhead health bar while our Dynamic Health Bar is active
-      if hideDefaultHealth then
-         appliedHealthHide = true
-         if origHealthDisplay[hum] == nil then
-            origHealthDisplay[hum] = hum.HealthDisplayType
-         end
-         if hum.HealthDisplayType ~= Enum.HumanoidHealthDisplayType.AlwaysOff then
-            hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
-         end
-      end
-
       if not hasDrawing then continue end
 
-      -- Smoothly Fading Breadcrumbs (time decay + tail taper)
+      -- Breadcrumbs (Smooth age + tail opacity fade)
       if S.Breadcrumbs then
          local posNow = root.Position
-         local latest = data.positions[1]
-         if not latest then
+         local lastPt = data.positions[1]
+
+         if not lastPt then
             table.insert(data.positions, 1, { pos = posNow, t = now })
          else
-            local step = (posNow - latest.pos).Magnitude
+            local step = (posNow - lastPt.pos).Magnitude
             if step > 50 then
                table.clear(data.positions)
                table.insert(data.positions, 1, { pos = posNow, t = now })
-            elseif step >= TRAIL_MIN_STEP then
+            elseif step >= 0.8 then
                table.insert(data.positions, 1, { pos = posNow, t = now })
-               if #data.positions > TRAIL_MAX_POINTS then
+               if #data.positions > MAX_TRAIL_LINES then
                   table.remove(data.positions)
                end
             end
          end
 
-         -- Prune expired samples from the tail
-         while #data.positions > 0 and (now - data.positions[#data.positions].t) > TRAIL_LIFETIME do
-            table.remove(data.positions)
+         for i = #data.positions, 1, -1 do
+            if (now - data.positions[i].t) >= TRAIL_LIFETIME then
+               table.remove(data.positions, i)
+            end
          end
 
-         for i = 1, TRAIL_MAX_SEGMENTS do
-            local sampleA = data.positions[i]
-            local sampleB = data.positions[i + 1]
+         for i = 1, MAX_TRAIL_LINES do
             local line = data.trailLines[i]
-            if sampleA and sampleB then
-               local ageAlpha = 1 - math.clamp((now - sampleB.t) / TRAIL_LIFETIME, 0, 1)
-               local tailAlpha = 1 - ((i - 1) / TRAIL_MAX_SEGMENTS)
-               local alpha = math.clamp(ageAlpha * tailAlpha, 0, 1)
-
-               if alpha > 0.02 then
-                  local v1 = cam:WorldToViewportPoint(sampleA.pos)
-                  local v2 = cam:WorldToViewportPoint(sampleB.pos)
-                  if v1.Z > 0 and v2.Z > 0 then
+            local ptA = (i == 1) and { pos = posNow, t = now } or data.positions[i - 1]
+            local ptB = data.positions[i]
+            if ptA and ptB then
+               local v1 = cam:WorldToViewportPoint(ptA.pos)
+               local v2 = cam:WorldToViewportPoint(ptB.pos)
+               if v1.Z > 0 and v2.Z > 0 then
+                  local timeAlpha = math.clamp(1 - ((now - ptB.t) / TRAIL_LIFETIME), 0, 1)
+                  local indexAlpha = 1 - ((i - 1) / MAX_TRAIL_LINES)
+                  local opacity = timeAlpha * indexAlpha
+                  if opacity > 0.02 then
                      line.From = Vector2.new(v1.X, v1.Y)
                      line.To = Vector2.new(v2.X, v2.Y)
                      line.Color = S.BoxColor
-                     line.Transparency = alpha
-                     line.Thickness = 0.8 + (1.4 * alpha)
+                     line.Transparency = opacity
                      line.Visible = true
                   else
                      line.Visible = false
@@ -562,15 +529,15 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
             end
          end
       else
-         table.clear(data.positions)
-         for i = 1, TRAIL_MAX_SEGMENTS do
+         if #data.positions > 0 then table.clear(data.positions) end
+         for i = 1, MAX_TRAIL_LINES do
             data.trailLines[i].Visible = false
          end
       end
 
       local rootVP = cam:WorldToViewportPoint(root.Position)
 
-      -- 3D Hitbox (near-plane Z > 0 check per edge)
+      -- 3D Hitbox
       if S.Box3D then
          local pts = GetBoxPoints(cam, root.CFrame, Vector3.new(4, 5.5, 2.2))
          for i, edge in ipairs(BOX_EDGES) do
@@ -589,7 +556,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
          for i = 1, 12 do data.lines[i].Visible = false end
       end
 
-      -- Look Direction (from Head forward)
+      -- Look Direction
       if S.LookLines and head then
          local sVP = cam:WorldToViewportPoint(head.Position)
          local eVP = cam:WorldToViewportPoint(head.Position + (head.CFrame.LookVector * 6))
@@ -605,7 +572,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
          data.lookLine.Visible = false
       end
 
-      -- Dynamic Health Bar (scales to projected character height)
+      -- Dynamic Outlined Health Bar (single bar: black outline ZIndex 1 + colored fill ZIndex 2)
       if S.HealthBars and rootVP.Z > 0 then
          local topPos = (head and head.Position + Vector3.new(0, 1, 0)) or (root.Position + Vector3.new(0, 3, 0))
          local botPos = root.Position - Vector3.new(0, 3, 0)
@@ -634,7 +601,7 @@ local mainRenderConn = RunService.RenderStepped:Connect(function()
          data.hpBar.Visible = false
       end
 
-      -- Distance / Name Drawing Text (suppressed if Elite Head Tags handles it)
+      -- Distance / Name Drawing Text
       local showDrawDist = S.Distance and not S.HeadTags
       local showDrawName = S.Names and not S.HeadTags
       if (showDrawDist or showDrawName) and (head or root) then
@@ -885,7 +852,6 @@ _G._EliteVisualCleanup = function()
    if HeadTagFolder then HeadTagFolder:Destroy() end
    if CrosshairGui then CrosshairGui:Destroy() end
 
-   RestoreDefaultHealthBars()
    RestoreViewmodelTrans()
 
    if appliedFullbright then
