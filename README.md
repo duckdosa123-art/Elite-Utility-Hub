@@ -1,2 +1,2 @@
 # Elite-Duck-Hub
-A comprehensive user experience improvement suite for Roblox players!
+Vibecoded this entire hub btw
