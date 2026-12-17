@@ -1086,6 +1086,11 @@ local function SleepAbortable(seconds)
    return _isSniping
 end
 
+local function ExtractThumbHash(url)
+   if type(url) ~= "string" then return nil end
+   return url:match("AvatarHeadshot%-([%w]+)%-") or url:match("/([%x]+)$")
+end
+
 local function RunAvatarTokenSniper(rawUsername)
    local username = (rawUsername or ""):match("^%s*(.-)%s*$")
    if username == "" then
@@ -1134,7 +1139,7 @@ local function RunAvatarTokenSniper(rawUsername)
          return
       end
 
-      -- Step 2: Friend Fast-Path (if target is an online friend with joins ON)
+      -- Step 2: Online Friend Fast-Path
       UpdateSniperUI("Sniper Status: Checking Online Friends", "Checking if " .. username .. " has direct friend joins available...", nil)
       local fOk, onlineFriends = pcall(LP.GetFriendsOnlineAsync, LP, 200)
       if fOk and type(onlineFriends) == "table" then
@@ -1151,7 +1156,7 @@ local function RunAvatarTokenSniper(rawUsername)
          end
       end
 
-      -- Step 3: Fetch Target Avatar Headshot URL
+      -- Step 3: Fetch Target Avatar Headshot Signature
       UpdateSniperUI("Sniper Status: Fetching Avatar", "Downloading headshot signature for UserId " .. targetUserId .. "...", "info")
       local thumbUrl = string.format(
          "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png&isCircular=false",
@@ -1160,6 +1165,7 @@ local function RunAvatarTokenSniper(rawUsername)
       local tOk, tRaw = pcall(function() return game:HttpGet(thumbUrl) end)
       local tDecOk, tData = pcall(function() return HttpService:JSONDecode(tRaw) end)
       local targetImg = (tOk and tDecOk and tData and tData.data and tData.data[1] and tData.data[1].imageUrl) or nil
+      local targetHash = ExtractThumbHash(targetImg)
 
       if type(targetImg) ~= "string" or targetImg == "" then
          _isSniping = false
@@ -1167,11 +1173,11 @@ local function RunAvatarTokenSniper(rawUsername)
          return
       end
 
-      -- Step 4: Paginate Public Servers & Batch-Verify Tokens
-      local cursor = nil
+      -- Step 4: Dual-Pass Public Server Scan (Desc + Asc) with URL-Encoded Cursors
       local pagesScanned = 0
       local serversChecked = 0
       local tokensChecked = 0
+      local seenServers = {}
       local tpFailedFlag = false
 
       local failConn = TeleportService.TeleportInitFailed:Connect(function(plr)
@@ -1186,178 +1192,190 @@ local function RunAvatarTokenSniper(rawUsername)
             local reqOk, res = pcall(reqFn, {
                Url = "https://thumbnails.roblox.com/v1/batch",
                Method = "POST",
-               Headers = { ["Content-Type"] = "application/json" },
+               Headers = {
+                  ["Content-Type"] = "application/json",
+                  ["Accept"] = "application/json",
+               },
                Body = HttpService:JSONEncode(batchBody),
             })
 
             if reqOk and res and res.StatusCode == 429 then
                UpdateSniperUI(
                   "Sniper Status: Rate Limit Backoff",
-                  string.format("Thumbnail API rate-limited (retry %d/3) | Checked %d tokens (%ds)", attempt, tokensChecked, math.floor(os.clock() - startClock)),
+                  string.format("Thumbnail API rate-limited (retry %d/3) | %d tokens checked (%ds)", attempt, tokensChecked, math.floor(os.clock() - startClock)),
                   "warn"
                )
-               if not SleepAbortable(2) then return nil end
+               if not SleepAbortable(2.5) then return nil end
+            elseif reqOk and res and res.StatusCode and res.StatusCode >= 400 then
+               Log(string.format("[Sniper] Thumbnail batch HTTP %d (retrying %d/3)", res.StatusCode, attempt), "warn")
+               if not SleepAbortable(1) then return nil end
             elseif reqOk and res and res.Body then
                local bOk, bJson = pcall(HttpService.JSONDecode, HttpService, res.Body)
                if bOk and bJson and type(bJson.data) == "table" then
                   tokensChecked += #batchBody
                   for _, entry in ipairs(bJson.data) do
-                     if entry.state == "Completed" and entry.imageUrl == targetImg then
-                        local foundJob = tokenToServer[entry.requestId]
-                        if foundJob then
-                           return foundJob
+                     if entry.state == "Completed" and type(entry.imageUrl) == "string" then
+                        local entryHash = ExtractThumbHash(entry.imageUrl)
+                        local isMatch = (entry.imageUrl == targetImg)
+                           or (targetHash ~= nil and entryHash == targetHash)
+                        if isMatch then
+                           local foundJob = tokenToServer[entry.requestId]
+                           if foundJob then return foundJob end
                         end
                      end
                   end
                   return nil
                end
             end
-            if not SleepAbortable(0.5) then return nil end
+            if not SleepAbortable(0.4) then return nil end
          end
          return nil
       end
 
-      while _isSniping do
-         local sUrl = string.format(
-            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100%s",
-            game.PlaceId, cursor and ("&cursor=" .. cursor) or ""
-         )
+      local function TryTeleportMatch(matchedJob)
+         tpFailedFlag = false
+         UpdateSniperUI("Sniper Status: MATCH FOUND!", "Joining server " .. matchedJob .. "...", "success")
+         BruteNotify("Token Sniper", "Found " .. username .. "! Teleporting...")
+         local tpOk = pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, matchedJob, LP)
+         end)
+         if tpOk then
+            local waitTp = 0
+            while waitTp < 3 and not tpFailedFlag and _isSniping do
+               task.wait(0.25)
+               waitTp += 0.25
+            end
+            if not tpFailedFlag and _isSniping then
+               return true
+            end
+         end
+         UpdateSniperUI("Sniper Status: Server Full / Retry", "Matched server failed to join; continuing scan...", "warn")
+         return false
+      end
 
-         local sJson = nil
-         for retry = 1, 4 do
-            if not _isSniping then break end
-            local sOk, sRaw = pcall(function() return game:HttpGet(sUrl) end)
-            local sDecOk, decoded = pcall(function() return HttpService:JSONDecode(sRaw) end)
-            if sOk and sDecOk and decoded and type(decoded.data) == "table" then
-               sJson = decoded
+      for _, sortOrder in ipairs({ "Desc", "Asc" }) do
+         if not _isSniping then break end
+         local cursor = nil
+
+         while _isSniping do
+            local sUrl = string.format(
+               "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=false&limit=100%s",
+               game.PlaceId,
+               sortOrder,
+               cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+            )
+
+            local sJson = nil
+            for retry = 1, 4 do
+               if not _isSniping then break end
+               local sOk, sRaw = pcall(function() return game:HttpGet(sUrl) end)
+               local sDecOk, decoded = pcall(function() return HttpService:JSONDecode(sRaw) end)
+               if sOk and sDecOk and decoded and type(decoded.data) == "table" then
+                  sJson = decoded
+                  break
+               end
+               UpdateSniperUI(
+                  "Sniper Status: API Backoff (" .. sortOrder .. ")",
+                  string.format("Server list rate-limited (retry %d/4) | Page %d | %d tokens checked", retry, pagesScanned, tokensChecked),
+                  "warn"
+               )
+               if not SleepAbortable(2.5) then break end
+            end
+
+            if not _isSniping or not sJson then
+               if _isSniping and not sJson then
+                  UpdateSniperUI("Sniper Status: Stopped", "Roblox Server API rate-limited after retries. Try again shortly.", "error")
+               end
                break
             end
-            UpdateSniperUI(
-               "Sniper Status: API Backoff",
-               string.format("Server list rate-limited (retry %d/4) | Page %d | %d tokens checked", retry, pagesScanned, tokensChecked),
-               "warn"
-            )
-            if not SleepAbortable(2.5) then break end
-         end
 
-         if not _isSniping then break end
-         if not sJson then
-            UpdateSniperUI("Sniper Status: Stopped", "Roblox Server API rate-limited after retries. Try again shortly.", "error")
-            break
-         end
+            pagesScanned += 1
+            local tokenToServer = {}
+            local batchBody = {}
 
-         pagesScanned += 1
-         local tokenToServer = {}
-         local batchBody = {}
+            for _, srv in ipairs(sJson.data) do
+               if not _isSniping then break end
+               if srv.id and srv.id ~= game.JobId and not seenServers[srv.id] then
+                  seenServers[srv.id] = true
+                  serversChecked += 1
 
-         for _, srv in ipairs(sJson.data) do
-            if not _isSniping then break end
-            serversChecked += 1
-            if srv.id ~= game.JobId and type(srv.playerTokens) == "table" then
-               for _, tok in ipairs(srv.playerTokens) do
-                  tokenToServer[tok] = srv.id
-                  table.insert(batchBody, {
-                     requestId = tok,
-                     token = tok,
-                     type = "AvatarHeadShot",
-                     size = "150x150",
-                     format = "Png",
-                     isCircular = false,
-                  })
+                  if type(srv.playerTokens) == "table" then
+                     for _, tok in ipairs(srv.playerTokens) do
+                        tokenToServer[tok] = srv.id
+                        table.insert(batchBody, {
+                           requestId = tok,
+                           token = tok,
+                           targetId = 0,
+                           type = "AvatarHeadShot",
+                           size = "150x150",
+                           format = "png",
+                           isCircular = false,
+                        })
 
-                  if #batchBody >= 100 then
-                     local matchedJob = FlushBatch(batchBody, tokenToServer)
-                     table.clear(batchBody)
+                        if #batchBody >= 100 then
+                           local matchedJob = FlushBatch(batchBody, tokenToServer)
+                           table.clear(batchBody)
 
-                     UpdateSniperUI(
-                        "Sniper Status: Scanning...",
-                        string.format(
-                           "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
-                           username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
-                        ),
-                        nil
-                     )
+                           UpdateSniperUI(
+                              "Sniper Status: Scanning (" .. sortOrder .. ")...",
+                              string.format(
+                                 "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
+                                 username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
+                              ),
+                              nil
+                           )
 
-                     if matchedJob then
-                        tpFailedFlag = false
-                        UpdateSniperUI("Sniper Status: MATCH FOUND!", "Joining server " .. matchedJob .. "...", "success")
-                        BruteNotify("Token Sniper", "Found " .. username .. "! Teleporting...")
-                        local tpOk = pcall(function()
-                           TeleportService:TeleportToPlaceInstance(game.PlaceId, matchedJob, LP)
-                        end)
-                        if tpOk then
-                           local waitTp = 0
-                           while waitTp < 3 and not tpFailedFlag and _isSniping do
-                              task.wait(0.25)
-                              waitTp += 0.25
-                           end
-                           if not tpFailedFlag and _isSniping then
+                           if matchedJob and TryTeleportMatch(matchedJob) then
                               failConn:Disconnect()
                               _isSniping = false
                               return
                            end
                         end
-                        UpdateSniperUI("Sniper Status: Server Full / Retry", "Matched server failed to join; continuing scan...", "warn")
                      end
                   end
                end
             end
-         end
 
-         if _isSniping and #batchBody > 0 then
-            local matchedJob = FlushBatch(batchBody, tokenToServer)
-            UpdateSniperUI(
-               "Sniper Status: Scanning...",
-               string.format(
-                  "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
-                  username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
-               ),
-               nil
-            )
-
-            if matchedJob then
-               tpFailedFlag = false
-               UpdateSniperUI("Sniper Status: MATCH FOUND!", "Joining server " .. matchedJob .. "...", "success")
-               BruteNotify("Token Sniper", "Found " .. username .. "! Teleporting...")
-               local tpOk = pcall(function()
-                  TeleportService:TeleportToPlaceInstance(game.PlaceId, matchedJob, LP)
-               end)
-               if tpOk then
-                  local waitTp = 0
-                  while waitTp < 3 and not tpFailedFlag and _isSniping do
-                     task.wait(0.25)
-                     waitTp += 0.25
-                  end
-                  if not tpFailedFlag and _isSniping then
-                     failConn:Disconnect()
-                     _isSniping = false
-                     return
-                  end
+            if _isSniping and #batchBody > 0 then
+               local matchedJob = FlushBatch(batchBody, tokenToServer)
+               UpdateSniperUI(
+                  "Sniper Status: Scanning (" .. sortOrder .. ")...",
+                  string.format(
+                     "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
+                     username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
+                  ),
+                  nil
+               )
+               if matchedJob and TryTeleportMatch(matchedJob) then
+                  failConn:Disconnect()
+                  _isSniping = false
+                  return
                end
             end
-         end
 
-         Log(string.format("[Sniper] Page %d complete (%d servers, %d tokens checked)", pagesScanned, serversChecked, tokensChecked), "info")
+            Log(string.format("[Sniper:%s] Page %d done (%d servers, %d tokens checked)", sortOrder, pagesScanned, serversChecked, tokensChecked), "info")
 
-         if sJson.nextPageCursor and sJson.nextPageCursor ~= "" then
-            cursor = sJson.nextPageCursor
-         else
-            UpdateSniperUI(
-               "Sniper Status: Not Found",
-               string.format(
-                  "Finished scanning %d public servers (%d tokens in %ds). %s may be offline, in another game, in a private server, or have joins off.",
-                  serversChecked, tokensChecked, math.floor(os.clock() - startClock), username
-               ),
-               "warn"
-            )
-            BruteNotify("Token Sniper", username .. " not found in public servers of this game.")
-            break
+            if type(sJson.nextPageCursor) == "string" and sJson.nextPageCursor ~= "" then
+               cursor = sJson.nextPageCursor
+            else
+               break
+            end
+            if not SleepAbortable(0.2) then break end
          end
-         if not SleepAbortable(0.15) then break end
       end
 
       failConn:Disconnect()
-      if not _isSniping then
+      if _isSniping then
+         UpdateSniperUI(
+            "Sniper Status: Not Found",
+            string.format(
+               "Scanned %d unique public servers (%d tokens in %ds). Not found—Roblox only exposes up to 5 tokens per server, or %s is in a private server / another game / joins off.",
+               serversChecked, tokensChecked, math.floor(os.clock() - startClock), username
+            ),
+            "warn"
+         )
+         BruteNotify("Token Sniper", username .. " not found in exposed public server tokens.")
+      else
          UpdateSniperUI(
             "Sniper Status: Cancelled",
             string.format("Stopped after %d servers (%d tokens, %ds).", serversChecked, tokensChecked, math.floor(os.clock() - startClock)),
@@ -1757,7 +1775,7 @@ local sniperCapText = (type(GetHttpRequestFn()) == "function")
 Tab:CreateParagraph({
    Title = "Avatar Token Sniper (Same Experience)",
    Content = sniperCapText
-      .. "\nNote: Scanning public server tokens takes time on large games. It only works if the target is in a public server of THIS experience (NOT private/VIP servers, or cross-game with joins turned off).",
+      .. "\nNote: Scans both Desc & Asc public server lists and takes time on large games. Roblox only exposes up to 5 avatar tokens per server (and caps server lists at 700), so players in slots #6+ of large servers, private servers, or cross-game with joins off cannot be seen.",
 })
 
 SniperStatusPara = Tab:CreateParagraph({
