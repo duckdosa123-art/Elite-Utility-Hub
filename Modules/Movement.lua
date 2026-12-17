@@ -26,6 +26,7 @@ local canJump = true           -- Jump Debounce
 local flyConn, charConn, diedConn
 local flyAtt, linVel, alignOrient
 local currentVel = Vector3.zero
+local lastYawCF = CFrame.identity
 local mobileUp, mobileDown = false, false
 local mobileHud
 
@@ -228,6 +229,8 @@ local function SetupFlyConstraints(root, humObj)
    alignOrient.Parent = root
 
    currentVel = root.AssemblyLinearVelocity
+   local initFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+   lastYawCF = (initFlat.Magnitude > 1e-3) and CFrame.lookAlong(Vector3.zero, initFlat.Unit) or CFrame.identity
    CreateMobileHud()
 
    diedConn = humObj.Died:Connect(function()
@@ -318,24 +321,37 @@ local function StartFly()
       linVel.MaxForce = math.max(root.AssemblyMass * 3000, 100000)
       linVel.VectorVelocity = currentVel
 
-      -- 5. Smooth character orientation
+      -- 5. Smooth character orientation (Shift / Shift-Lock follows camera)
       local camDist = (camCF.Position - cam.Focus.Position).Magnitude
-      if _flyMode == "Camera Locked" and camDist >= 1.5 then
+      local shiftLockOn = (UIS.MouseBehavior == Enum.MouseBehavior.LockCenter)
+      local shiftHeld = not UIS:GetFocusedTextBox()
+         and (UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift))
+      local usingShift = shiftLockOn or shiftHeld
+
+      if camDist < 1.5 then
+         -- First-person: keep torso upright aligned to camera yaw
+         lastYawCF = CFrame.lookAlong(Vector3.zero, flatLook)
+         alignOrient.CFrame = lastYawCF
+      elseif _flyMode == "Camera Locked" or usingShift then
+         -- Shift active (or Camera Locked mode): body pitches & turns with camera
+         lastYawCF = CFrame.lookAlong(Vector3.zero, flatLook)
          alignOrient.CFrame = camCF.Rotation
       else
-         local baseYaw = CFrame.lookAlong(Vector3.zero, flatLook)
-         if camDist < 1.5 then
-            -- First-person: keep torso upright so limbs don't clip into view
-            alignOrient.CFrame = baseYaw
-         else
-            local relVel = baseYaw:VectorToObjectSpace(currentVel)
-            local speedRef = math.max(_s, 1)
-            local fwdRatio = math.clamp(-relVel.Z / speedRef, -1, 1)
-            local rightRatio = math.clamp(relVel.X / speedRef, -1, 1)
-            local pitchAngle = -fwdRatio * math.rad(25)
-            local rollAngle = -rightRatio * math.rad(20)
-            alignOrient.CFrame = baseYaw * CFrame.Angles(pitchAngle, 0, rollAngle)
+         -- Free-camera flight: face movement direction, hold yaw when hovering
+         local horizVel = Vector3.new(currentVel.X, 0, currentVel.Z)
+         if horizVel.Magnitude > 1 then
+            local targetYaw = CFrame.lookAlong(Vector3.zero, horizVel.Unit)
+            lastYawCF = lastYawCF:Lerp(targetYaw, math.clamp(1 - math.exp(-10 * dt), 0, 1))
          end
+
+         local relVel = lastYawCF:VectorToObjectSpace(currentVel)
+         local speedRef = math.max(_s, 1)
+         local fwdRatio = math.clamp(-relVel.Z / speedRef, -1, 1)
+         local rightRatio = math.clamp(relVel.X / speedRef, -1, 1)
+         local pitchAngle = -fwdRatio * math.rad(25)
+         local rollAngle = -rightRatio * math.rad(20)
+         alignOrient.CFrame = lastYawCF * CFrame.Angles(pitchAngle, 0, rollAngle)
+      end
       end
    end)
 end
