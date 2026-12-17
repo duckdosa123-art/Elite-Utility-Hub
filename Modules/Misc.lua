@@ -1118,13 +1118,23 @@ local function RunAvatarTokenSniper(rawUsername)
    local startClock = os.clock()
 
    local function SafeHttpGet(url)
+      local rOk, rRes = pcall(reqFn, {
+         Url = url,
+         Method = "GET",
+         Headers = {
+            ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ["Accept"] = "application/json",
+         },
+      })
+      if rOk and type(rRes) == "table" then
+         local body = rRes.Body or rRes.body
+         if type(body) == "string" and body ~= "" then
+            return body
+         end
+      end
       local ok, res = pcall(function() return game:HttpGet(url) end)
       if ok and type(res) == "string" and res ~= "" then
          return res
-      end
-      local rOk, rRes = pcall(reqFn, { Url = url, Method = "GET" })
-      if rOk and type(rRes) == "table" then
-         return rRes.Body or rRes.body
       end
       return nil
    end
@@ -1280,15 +1290,17 @@ local function RunAvatarTokenSniper(rawUsername)
          return false
       end
 
+      local printedDebug = false
       for _, sortOrder in ipairs({ "Desc", "Asc" }) do
          if not _isSniping then break end
+         local sortNum = (sortOrder == "Desc") and 2 or 1
          local cursor = nil
 
          while _isSniping do
             local sUrl = string.format(
-               "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=false&limit=100%s",
+               "https://games.roblox.com/v1/games/%d/servers/0?sortOrder=%d&excludeFullGames=false&limit=100%s",
                game.PlaceId,
-               sortOrder,
+               sortNum,
                cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
             )
 
@@ -1317,6 +1329,16 @@ local function RunAvatarTokenSniper(rawUsername)
             end
 
             pagesScanned += 1
+            if not printedDebug and sJson.data[1] then
+               printedDebug = true
+               local s1 = sJson.data[1]
+               print(string.format(
+                  "[SNIPER DEBUG] Server1 playing=%s | playerTokens=%s | count=%d",
+                  tostring(s1.playing),
+                  type(s1.playerTokens),
+                  type(s1.playerTokens) == "table" and #s1.playerTokens or -1
+               ))
+            end
             local tokenToServer = {}
             local batchBody = {}
 
