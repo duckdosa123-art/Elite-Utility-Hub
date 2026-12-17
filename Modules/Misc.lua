@@ -1117,6 +1117,18 @@ local function RunAvatarTokenSniper(rawUsername)
    _isSniping = true
    local startClock = os.clock()
 
+   local function SafeHttpGet(url)
+      local ok, res = pcall(function() return game:HttpGet(url) end)
+      if ok and type(res) == "string" and res ~= "" then
+         return res
+      end
+      local rOk, rRes = pcall(reqFn, { Url = url, Method = "GET" })
+      if rOk and type(rRes) == "table" then
+         return rRes.Body or rRes.body
+      end
+      return nil
+   end
+
    task.spawn(function()
       -- Step 1: Resolve Username -> UserId
       UpdateSniperUI("Sniper Status: Resolving User", "Looking up UserId for '" .. username .. "'...", "info")
@@ -1162,9 +1174,9 @@ local function RunAvatarTokenSniper(rawUsername)
          "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png&isCircular=false",
          targetUserId
       )
-      local tOk, tRaw = pcall(function() return game:HttpGet(thumbUrl) end)
+      local tRaw = SafeHttpGet(thumbUrl)
       local tDecOk, tData = pcall(function() return HttpService:JSONDecode(tRaw) end)
-      local targetImg = (tOk and tDecOk and tData and tData.data and tData.data[1] and tData.data[1].imageUrl) or nil
+      local targetImg = (tRaw and tDecOk and tData and tData.data and tData.data[1] and tData.data[1].imageUrl) or nil
       local targetHash = ExtractThumbHash(targetImg)
 
       if type(targetImg) ~= "string" or targetImg == "" then
@@ -1173,10 +1185,12 @@ local function RunAvatarTokenSniper(rawUsername)
          return
       end
 
-      -- Step 4: Dual-Pass Public Server Scan (Desc + Asc) with URL-Encoded Cursors
+      -- Step 4: Dual-Pass Public Server Scan (Desc + Asc)
       local pagesScanned = 0
       local serversChecked = 0
+      local rawTokensSeen = 0
       local tokensChecked = 0
+      local lastBatchErr = nil
       local seenServers = {}
       local tpFailedFlag = false
 
@@ -1194,25 +1208,33 @@ local function RunAvatarTokenSniper(rawUsername)
                Method = "POST",
                Headers = {
                   ["Content-Type"] = "application/json",
-                  ["Accept"] = "application/json",
                },
                Body = HttpService:JSONEncode(batchBody),
             })
 
-            if reqOk and res and res.StatusCode == 429 then
+            local status = type(res) == "table" and (res.StatusCode or res.status_code or res.Status) or nil
+            local body = type(res) == "table" and (res.Body or res.body) or nil
+
+            if not reqOk then
+               lastBatchErr = "request() error: " .. tostring(res)
+               if not SleepAbortable(0.6) then return nil end
+            elseif status == 429 then
+               lastBatchErr = "HTTP 429 Rate Limit"
                UpdateSniperUI(
                   "Sniper Status: Rate Limit Backoff",
                   string.format("Thumbnail API rate-limited (retry %d/3) | %d tokens checked (%ds)", attempt, tokensChecked, math.floor(os.clock() - startClock)),
                   "warn"
                )
                if not SleepAbortable(2.5) then return nil end
-            elseif reqOk and res and res.StatusCode and res.StatusCode >= 400 then
-               Log(string.format("[Sniper] Thumbnail batch HTTP %d (retrying %d/3)", res.StatusCode, attempt), "warn")
-               if not SleepAbortable(1) then return nil end
-            elseif reqOk and res and res.Body then
-               local bOk, bJson = pcall(HttpService.JSONDecode, HttpService, res.Body)
-               if bOk and bJson and type(bJson.data) == "table" then
+            elseif status and status >= 400 then
+               lastBatchErr = string.format("HTTP %d: %s", status, tostring(body or ""):sub(1, 80))
+               Log("[Sniper] Batch " .. lastBatchErr, "warn")
+               if not SleepAbortable(0.8) then return nil end
+            elseif type(body) == "string" and body ~= "" then
+               local bOk, bJson = pcall(HttpService.JSONDecode, HttpService, body)
+               if bOk and type(bJson) == "table" and type(bJson.data) == "table" then
                   tokensChecked += #batchBody
+                  lastBatchErr = nil
                   for _, entry in ipairs(bJson.data) do
                      if entry.state == "Completed" and type(entry.imageUrl) == "string" then
                         local entryHash = ExtractThumbHash(entry.imageUrl)
@@ -1225,9 +1247,14 @@ local function RunAvatarTokenSniper(rawUsername)
                      end
                   end
                   return nil
+               else
+                  lastBatchErr = "Invalid batch JSON: " .. body:sub(1, 80)
+                  if not SleepAbortable(0.5) then return nil end
                end
+            else
+               lastBatchErr = "Empty response (status=" .. tostring(status) .. ")"
+               if not SleepAbortable(0.5) then return nil end
             end
-            if not SleepAbortable(0.4) then return nil end
          end
          return nil
       end
@@ -1268,9 +1295,9 @@ local function RunAvatarTokenSniper(rawUsername)
             local sJson = nil
             for retry = 1, 4 do
                if not _isSniping then break end
-               local sOk, sRaw = pcall(function() return game:HttpGet(sUrl) end)
+               local sRaw = SafeHttpGet(sUrl)
                local sDecOk, decoded = pcall(function() return HttpService:JSONDecode(sRaw) end)
-               if sOk and sDecOk and decoded and type(decoded.data) == "table" then
+               if sRaw and sDecOk and decoded and type(decoded.data) == "table" then
                   sJson = decoded
                   break
                end
@@ -1300,16 +1327,17 @@ local function RunAvatarTokenSniper(rawUsername)
                   serversChecked += 1
 
                   if type(srv.playerTokens) == "table" then
+                     rawTokensSeen += #srv.playerTokens
                      for _, tok in ipairs(srv.playerTokens) do
-                        tokenToServer[tok] = srv.id
+                        local reqId = "0:" .. tok .. ":AvatarHeadshot:150x150:png:regular"
+                        tokenToServer[reqId] = srv.id
                         table.insert(batchBody, {
-                           requestId = tok,
-                           token = tok,
+                           requestId = reqId,
                            targetId = 0,
+                           token = tok,
                            type = "AvatarHeadShot",
                            size = "150x150",
                            format = "png",
-                           isCircular = false,
                         })
 
                         if #batchBody >= 100 then
@@ -1319,8 +1347,8 @@ local function RunAvatarTokenSniper(rawUsername)
                            UpdateSniperUI(
                               "Sniper Status: Scanning (" .. sortOrder .. ")...",
                               string.format(
-                                 "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
-                                 username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
+                                 "Target: %s | Page: %d | Servers: %d | Tokens: %d/%d | Elapsed: %ds",
+                                 username, pagesScanned, serversChecked, tokensChecked, rawTokensSeen, math.floor(os.clock() - startClock)
                               ),
                               nil
                            )
@@ -1341,8 +1369,8 @@ local function RunAvatarTokenSniper(rawUsername)
                UpdateSniperUI(
                   "Sniper Status: Scanning (" .. sortOrder .. ")...",
                   string.format(
-                     "Target: %s | Page: %d | Servers: %d | Tokens: %d | Elapsed: %ds",
-                     username, pagesScanned, serversChecked, tokensChecked, math.floor(os.clock() - startClock)
+                     "Target: %s | Page: %d | Servers: %d | Tokens: %d/%d | Elapsed: %ds",
+                     username, pagesScanned, serversChecked, tokensChecked, rawTokensSeen, math.floor(os.clock() - startClock)
                   ),
                   nil
                )
@@ -1353,7 +1381,7 @@ local function RunAvatarTokenSniper(rawUsername)
                end
             end
 
-            Log(string.format("[Sniper:%s] Page %d done (%d servers, %d tokens checked)", sortOrder, pagesScanned, serversChecked, tokensChecked), "info")
+            Log(string.format("[Sniper:%s] Page %d done (%d servers, %d/%d tokens)", sortOrder, pagesScanned, serversChecked, tokensChecked, rawTokensSeen), "info")
 
             if type(sJson.nextPageCursor) == "string" and sJson.nextPageCursor ~= "" then
                cursor = sJson.nextPageCursor
@@ -1366,15 +1394,30 @@ local function RunAvatarTokenSniper(rawUsername)
 
       failConn:Disconnect()
       if _isSniping then
-         UpdateSniperUI(
-            "Sniper Status: Not Found",
-            string.format(
-               "Scanned %d unique public servers (%d tokens in %ds). Not found—Roblox only exposes up to 5 tokens per server, or %s is in a private server / another game / joins off.",
-               serversChecked, tokensChecked, math.floor(os.clock() - startClock), username
-            ),
-            "warn"
-         )
-         BruteNotify("Token Sniper", username .. " not found in exposed public server tokens.")
+         local elapsed = math.floor(os.clock() - startClock)
+         if rawTokensSeen == 0 then
+            UpdateSniperUI(
+               "Sniper Status: No Tokens Exposed",
+               string.format("Scanned %d servers in %ds, but Roblox returned 0 playerTokens for this place.", serversChecked, elapsed),
+               "warn"
+            )
+         elseif tokensChecked == 0 and lastBatchErr then
+            UpdateSniperUI(
+               "Sniper Status: Batch Request Failed",
+               string.format("Found %d tokens across %d servers, but Thumbnail Batch failed (%s).", rawTokensSeen, serversChecked, lastBatchErr),
+               "error"
+            )
+         else
+            UpdateSniperUI(
+               "Sniper Status: Not Found",
+               string.format(
+                  "Scanned %d servers (%d/%d tokens in %ds). Not found—Roblox only exposes up to 5 tokens per server, or %s is in a private server / another game / joins off.",
+                  serversChecked, tokensChecked, rawTokensSeen, elapsed, username
+               ),
+               "warn"
+            )
+            BruteNotify("Token Sniper", username .. " not found in exposed public server tokens.")
+         end
       else
          UpdateSniperUI(
             "Sniper Status: Cancelled",
