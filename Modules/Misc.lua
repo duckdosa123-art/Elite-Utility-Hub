@@ -1840,7 +1840,7 @@ local sniperCapText = (type(GetHttpRequestFn()) == "function")
 Tab:CreateParagraph({
    Title = "Avatar Token Sniper (Same Experience)",
    Content = sniperCapText
-      .. "\nNote: Scans both Desc & Asc public server lists and takes time on large games. Roblox only exposes up to 5 avatar tokens per server (and caps server lists at 700), so players in slots #6+ of large servers, private servers, or cross-game with joins off cannot be seen.",
+      .. "\nNote: THIS PROBABALY WON'T WORK SINCE ROBLOX BACKEND SENDS EMPTY ARRYS TO UNAUTHENTICATED REQUESTS BUT YOU CAN JOIN YOUR FRIEND IN THE SAME EXPERIENCE. Scans both Desc & Asc public server lists and takes time on large games. Roblox only exposes up to 5 avatar tokens per server (and caps server lists at 700), so players in slots #6+ of large servers, private servers, or cross-game with joins off cannot be seen.",
 })
 
 SniperStatusPara = Tab:CreateParagraph({
