@@ -1,4 +1,4 @@
--- Movement.lua - Elite-Utility-Hub
+-- Movement.lua - Elite-Utility-Hub (Production)
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
@@ -7,28 +7,60 @@ local CoreGui = game:GetService("CoreGui")
 local LP = Players.LocalPlayer
 local Tab = _G.MoveTab
 
--- Capture default values safely
-local char = LP.Character or LP.CharacterAdded:Wait()
-local hum = char:WaitForChild("Humanoid")
-local defaultWS = hum.WalkSpeed or 16
-local defaultJP = hum.JumpPower or 50
+-- Tear down any previous instance if script is re-executed
+if type(_G._EliteMovementCleanup) == "function" then
+   pcall(_G._EliteMovementCleanup)
+end
 
--- States
-local _f = false               -- Flight
-local _s = 50                  -- Flight Speed
-local _flySmooth = 14          -- Acceleration / Braking Responsiveness
-local _flyMode = "Dynamic Tilt"-- "Dynamic Tilt" | "Camera Locked"
-local _nc = false              -- Noclip
-local _ij = false              -- Inf Jump
-local canJump = true           -- Jump Debounce
+local function Log(msg, level)
+   if type(_G.EliteLog) == "function" then
+      pcall(_G.EliteLog, msg, level)
+   end
+end
 
--- Flight Physics Internals
-local flyConn, charConn, diedConn
+local function GetCharParts()
+   local c = LP.Character
+   if not c then return nil, nil, nil end
+   local r = c:FindFirstChild("HumanoidRootPart")
+   local h = c:FindFirstChildOfClass("Humanoid")
+   return c, r, h
+end
+
+-- Capture initial game defaults safely
+local initChar = LP.Character or LP.CharacterAdded:Wait()
+local initHum = initChar:FindFirstChildOfClass("Humanoid") or initChar:WaitForChild("Humanoid", 10)
+local defaultWS = (initHum and initHum.WalkSpeed) or 16
+local defaultJP = (initHum and initHum.JumpPower) or 50
+local defaultUseJP = (initHum and initHum.UseJumpPower) ~= false
+
+-- Module States
+local _f = false                 -- Flight
+local _s = 50                    -- Flight Speed
+local _flySmooth = 16            -- Flight Acceleration/Braking Responsiveness
+local _flyMode = "Camera Locked" -- "Camera Locked" | "Dynamic Tilt"
+local _nc = false                -- Noclip
+local _ij = false                -- Infinite Jump
+local _tpWalk = false            -- TP-Walk
+local _tpWalkSpeed = 2
+
+local customWS = nil             -- Nil until user modifies SpeedSlider
+local customJP = nil             -- Nil until user modifies JumpSlider
+local lastJumpTime = 0
+
+-- Connections & Instances
+local globalConns = {}
+local flyConn, flyDiedConn
 local flyAtt, linVel, alignOrient
 local currentVel = Vector3.zero
-local lastYawCF = CFrame.identity
 local mobileUp, mobileDown = false, false
 local mobileHud
+
+local noclipStepConn, noclipAddConn, noclipRemConn
+local noclipParts = {}
+local origCanCollide = {}
+
+local infJumpConn
+local tpWalkConn
 
 -- [ 1. SPEED & JUMP SECTION ]
 local SpeedSlider = Tab:CreateSlider({
@@ -36,13 +68,14 @@ local SpeedSlider = Tab:CreateSlider({
    Range = {16, 250},
    Increment = 1,
    Suffix = "SPS",
-   CurrentValue = defaultWS,
+   CurrentValue = math.clamp(defaultWS, 16, 250),
    Flag = "SpeedSlider",
    Callback = function(Value)
-      local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+      customWS = Value
+      local _, _, h = GetCharParts()
       if h then
          h.WalkSpeed = Value
-         _G.EliteLog("WalkSpeed set to " .. Value, "info")
+         Log("WalkSpeed set to " .. Value, "info")
       end
    end,
 })
@@ -52,13 +85,15 @@ local JumpSlider = Tab:CreateSlider({
    Range = {50, 500},
    Increment = 1,
    Suffix = "Power",
-   CurrentValue = defaultJP,
+   CurrentValue = math.clamp(defaultJP, 50, 500),
    Flag = "JumpSlider",
    Callback = function(Value)
-      local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+      customJP = Value
+      local _, _, h = GetCharParts()
       if h then
+         h.UseJumpPower = true
          h.JumpPower = Value
-         _G.EliteLog("JumpPower set to " .. Value, "info")
+         Log("JumpPower set to " .. Value, "info")
       end
    end,
 })
@@ -66,18 +101,23 @@ local JumpSlider = Tab:CreateSlider({
 Tab:CreateButton({
    Name = "Reset to Game Defaults",
    Callback = function()
-      local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+      customWS = nil
+      customJP = nil
+      SpeedSlider:Set(math.clamp(defaultWS, 16, 250))
+      JumpSlider:Set(math.clamp(defaultJP, 50, 500))
+      local _, _, h = GetCharParts()
       if h then
-         SpeedSlider:Set(defaultWS)
-         JumpSlider:Set(defaultJP)
-         _G.EliteLog("Movement stats reset to defaults", "success")
+         h.WalkSpeed = defaultWS
+         h.JumpPower = defaultJP
+         h.UseJumpPower = defaultUseJP
       end
+      Log("Movement stats reset to defaults", "success")
    end,
 })
 
 Tab:CreateSection("Elite Flight System")
 
--- [ 2. PRODUCTION FLIGHT ENGINE ]
+-- [ 2. FLIGHT ENGINE ]
 local FLIGHT_DISABLED_STATES = {
    Enum.HumanoidStateType.FallingDown,
    Enum.HumanoidStateType.Ragdoll,
@@ -161,7 +201,7 @@ end
 
 local function CleanFly()
    if flyConn then flyConn:Disconnect() flyConn = nil end
-   if diedConn then diedConn:Disconnect() diedConn = nil end
+   if flyDiedConn then flyDiedConn:Disconnect() flyDiedConn = nil end
 
    if linVel then linVel:Destroy() linVel = nil end
    if alignOrient then alignOrient:Destroy() alignOrient = nil end
@@ -170,8 +210,7 @@ local function CleanFly()
    DestroyMobileHud()
    currentVel = Vector3.zero
 
-   local c = LP.Character
-   local h = c and c:FindFirstChildOfClass("Humanoid")
+   local _, _, h = GetCharParts()
    if h then
       for _, state in ipairs(FLIGHT_DISABLED_STATES) do
          h:SetStateEnabled(state, true)
@@ -188,7 +227,6 @@ end
 local function SetupFlyConstraints(root, humObj)
    CleanFly()
 
-   -- Stop looping walk/fall animations before locking posture
    local animator = humObj:FindFirstChildOfClass("Animator")
    if animator then
       for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
@@ -202,6 +240,8 @@ local function SetupFlyConstraints(root, humObj)
    humObj.AutoRotate = false
    humObj.PlatformStand = true
 
+   local forceLimit = math.max(root.AssemblyMass * 3000, 100000)
+
    flyAtt = Instance.new("Attachment")
    flyAtt.Name = "EliteFlyAttachment"
    flyAtt.Parent = root
@@ -212,7 +252,7 @@ local function SetupFlyConstraints(root, humObj)
    linVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
    linVel.RelativeTo = Enum.ActuatorRelativeTo.World
    linVel.ForceLimitMode = Enum.ForceLimitMode.Magnitude
-   linVel.MaxForce = math.max(root.AssemblyMass * 3000, 100000)
+   linVel.MaxForce = forceLimit
    linVel.VectorVelocity = root.AssemblyLinearVelocity
    linVel.Parent = root
 
@@ -222,18 +262,16 @@ local function SetupFlyConstraints(root, humObj)
    alignOrient.Attachment0 = flyAtt
    alignOrient.AlignType = Enum.AlignType.AllAxes
    alignOrient.RigidityEnabled = false
-   alignOrient.MaxTorque = math.max(root.AssemblyMass * 3000, 100000)
+   alignOrient.MaxTorque = forceLimit
    alignOrient.MaxAngularVelocity = math.huge
-   alignOrient.Responsiveness = 45
-   alignOrient.CFrame = root.CFrame.Rotation
+   alignOrient.Responsiveness = 60
+   alignOrient.CFrame = (workspace.CurrentCamera and workspace.CurrentCamera.CFrame.Rotation) or root.CFrame.Rotation
    alignOrient.Parent = root
 
    currentVel = root.AssemblyLinearVelocity
-   local initFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
-   lastYawCF = (initFlat.Magnitude > 1e-3) and CFrame.lookAlong(Vector3.zero, initFlat.Unit) or CFrame.identity
    CreateMobileHud()
 
-   diedConn = humObj.Died:Connect(function()
+   flyDiedConn = humObj.Died:Connect(function()
       CleanFly()
    end)
 end
@@ -243,7 +281,6 @@ local function GetYawBasis(camCF)
    if flatLook.Magnitude > 1e-3 then
       flatLook = flatLook.Unit
    else
-      -- Camera pitched nearly ±90°: derive forward direction from UpVector
       local sign = (camCF.LookVector.Y < 0) and 1 or -1
       local flatUp = Vector3.new(camCF.UpVector.X, 0, camCF.UpVector.Z) * sign
       flatLook = (flatUp.Magnitude > 1e-3) and flatUp.Unit or Vector3.new(0, 0, -1)
@@ -253,17 +290,13 @@ local function GetYawBasis(camCF)
 end
 
 local function StartFly()
-   local c = LP.Character
-   local r = c and c:FindFirstChild("HumanoidRootPart")
-   local h = c and c:FindFirstChildOfClass("Humanoid")
+   local c, r, h = GetCharParts()
    if not (c and r and h and h.Health > 0) then return end
 
    SetupFlyConstraints(r, h)
 
-   flyConn = RunService.Heartbeat:Connect(function(dt)
-      local charNow = LP.Character
-      local root = charNow and charNow:FindFirstChild("HumanoidRootPart")
-      local humNow = charNow and charNow:FindFirstChildOfClass("Humanoid")
+   flyConn = RunService.Heartbeat:Connect(function(rawDt)
+      local _, root, humNow = GetCharParts()
       local cam = workspace.CurrentCamera
 
       if not _f or not root or not humNow or humNow.Health <= 0 or not cam then
@@ -276,11 +309,10 @@ local function StartFly()
          return
       end
 
-      -- Keep Humanoid locked against gravity/seat interference
       if not humNow.PlatformStand then humNow.PlatformStand = true end
       if humNow.AutoRotate then humNow.AutoRotate = false end
 
-      -- 1. Extract cross-platform input (WASD + Mobile Thumbstick + Gamepad)
+      local dt = math.min(rawDt, 0.1)
       local camCF = cam.CFrame
       local flatLook, flatRight = GetYawBasis(camCF)
       local moveDir = humNow.MoveDirection
@@ -288,7 +320,6 @@ local function StartFly()
       local forwardInput = moveDir:Dot(flatLook)
       local strafeInput = moveDir:Dot(flatRight)
 
-      -- 2. Vertical Ascend / Descend (Keyboard guarded against chat + Mobile HUD)
       local verticalInput = 0
       if not UIS:GetFocusedTextBox() then
          if UIS:IsKeyDown(Enum.KeyCode.Space) then verticalInput += 1 end
@@ -300,7 +331,6 @@ local function StartFly()
       if mobileDown then verticalInput -= 1 end
       verticalInput = math.clamp(verticalInput, -1, 1)
 
-      -- 3. 3D Camera-relative wish vector (preserves analog thumbstick scaling)
       local wishDir = (camCF.LookVector * forwardInput)
          + (camCF.RightVector * strafeInput)
          + (Vector3.yAxis * verticalInput)
@@ -310,61 +340,34 @@ local function StartFly()
       end
 
       local targetVel = wishDir * _s
-
-      -- 4. Frame-rate independent exponential smoothing
       local alpha = 1 - math.exp(-_flySmooth * dt)
       currentVel = currentVel:Lerp(targetVel, alpha)
       if currentVel.Magnitude < 0.05 and targetVel.Magnitude == 0 then
          currentVel = Vector3.zero
       end
 
-      linVel.MaxForce = math.max(root.AssemblyMass * 3000, 100000)
+      local forceLimit = math.max(root.AssemblyMass * 3000, 100000)
+      linVel.MaxForce = forceLimit
       linVel.VectorVelocity = currentVel
 
-      -- 5. Smooth character orientation (Shift / Shift-Lock follows camera)
-      local camDist = (camCF.Position - cam.Focus.Position).Magnitude
-      local shiftLockOn = (UIS.MouseBehavior == Enum.MouseBehavior.LockCenter)
-      local shiftHeld = not UIS:GetFocusedTextBox()
-         and (UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift))
-      local usingShift = shiftLockOn or shiftHeld
-
-      if camDist < 1.5 then
-         -- First-person: keep torso upright aligned to camera yaw
-         lastYawCF = CFrame.lookAlong(Vector3.zero, flatLook)
-         alignOrient.CFrame = lastYawCF
-      elseif _flyMode == "Camera Locked" or usingShift then
-         -- Shift active (or Camera Locked mode): body pitches & turns with camera
-         lastYawCF = CFrame.lookAlong(Vector3.zero, flatLook)
+      alignOrient.MaxTorque = forceLimit
+      if _flyMode == "Camera Locked" then
          alignOrient.CFrame = camCF.Rotation
       else
-         -- Free-camera flight: face movement direction, hold yaw when hovering
-         local horizVel = Vector3.new(currentVel.X, 0, currentVel.Z)
-         if horizVel.Magnitude > 1 then
-            local targetYaw = CFrame.lookAlong(Vector3.zero, horizVel.Unit)
-            lastYawCF = lastYawCF:Lerp(targetYaw, math.clamp(1 - math.exp(-10 * dt), 0, 1))
+         local baseYaw = CFrame.lookAlong(Vector3.zero, flatLook)
+         local camDist = (camCF.Position - cam.Focus.Position).Magnitude
+         if camDist < 1.5 then
+            alignOrient.CFrame = baseYaw
+         else
+            local relVel = baseYaw:VectorToObjectSpace(currentVel)
+            local speedRef = math.max(_s, 1)
+            local fwdRatio = math.clamp(-relVel.Z / speedRef, -1, 1)
+            local rightRatio = math.clamp(relVel.X / speedRef, -1, 1)
+            alignOrient.CFrame = baseYaw * CFrame.Angles(-fwdRatio * math.rad(25), 0, -rightRatio * math.rad(20))
          end
-
-         local relVel = lastYawCF:VectorToObjectSpace(currentVel)
-         local speedRef = math.max(_s, 1)
-         local fwdRatio = math.clamp(-relVel.Z / speedRef, -1, 1)
-         local rightRatio = math.clamp(relVel.X / speedRef, -1, 1)
-         local pitchAngle = -fwdRatio * math.rad(25)
-         local rollAngle = -rightRatio * math.rad(20)
-         alignOrient.CFrame = lastYawCF * CFrame.Angles(pitchAngle, 0, rollAngle)
-      end
       end
    end)
 end
-
--- Re-engage cleanly if player respawns while Flight toggle is still ON
-charConn = LP.CharacterAdded:Connect(function(newChar)
-   if _f then
-      newChar:WaitForChild("HumanoidRootPart", 10)
-      newChar:WaitForChild("Humanoid", 10)
-      task.wait(0.1)
-      if _f then StartFly() end
-   end
-end)
 
 Tab:CreateToggle({
    Name = "Elite Flight",
@@ -372,7 +375,7 @@ Tab:CreateToggle({
    Flag = "FlyToggle",
    Callback = function(Value)
       _f = Value
-      _G.EliteLog("Flight: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
+      Log("Flight: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
       if Value then
          StartFly()
       else
@@ -390,7 +393,7 @@ Tab:CreateSlider({
    Flag = "FlySpeed",
    Callback = function(Value)
       _s = Value
-      _G.EliteLog("Flight Speed updated to " .. Value, "info")
+      Log("Flight Speed updated to " .. Value, "info")
    end,
 })
 
@@ -399,7 +402,7 @@ Tab:CreateSlider({
    Range = {4, 30},
    Increment = 1,
    Suffix = "Resp",
-   CurrentValue = 14,
+   CurrentValue = 16,
    Flag = "FlySmoothness",
    Callback = function(Value)
       _flySmooth = Value
@@ -408,8 +411,8 @@ Tab:CreateSlider({
 
 Tab:CreateDropdown({
    Name = "Flight Orientation",
-   Options = {"Dynamic Tilt", "Camera Locked"},
-   CurrentOption = {"Dynamic Tilt"},
+   Options = {"Camera Locked", "Dynamic Tilt"},
+   CurrentOption = {"Camera Locked"},
    MultipleOptions = false,
    Flag = "FlyMode",
    Callback = function(Option)
@@ -420,10 +423,10 @@ Tab:CreateDropdown({
 Tab:CreateButton({
    Name = "UP (one stud)",
    Callback = function()
-      local r = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+      local _, r = GetCharParts()
       if r then
          r.CFrame = r.CFrame + Vector3.new(0, 1, 0)
-         _G.EliteLog("Position Adjusted: +1 Stud Up", "info")
+         Log("Position Adjusted: +1 Stud Up", "info")
       end
    end,
 })
@@ -431,10 +434,10 @@ Tab:CreateButton({
 Tab:CreateButton({
    Name = "DOWN (one stud)",
    Callback = function()
-      local r = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+      local _, r = GetCharParts()
       if r then
          r.CFrame = r.CFrame + Vector3.new(0, -1, 0)
-         _G.EliteLog("Position Adjusted: -1 Stud Down", "info")
+         Log("Position Adjusted: -1 Stud Down", "info")
       end
    end,
 })
@@ -442,17 +445,31 @@ Tab:CreateButton({
 Tab:CreateSection("Movement Physics")
 
 -- [ 3. INF JUMP ENGINE ]
-UIS.JumpRequest:Connect(function()
-   if _ij and canJump then
-      local h = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-      if h then
-         canJump = false
+local function EnableInfJump()
+   if infJumpConn then return end
+   infJumpConn = UIS.JumpRequest:Connect(function()
+      if not _ij or _f then return end
+      local now = os.clock()
+      if now - lastJumpTime < 0.18 then return end
+
+      local _, _, h = GetCharParts()
+      if h and h.Health > 0 and not h.PlatformStand then
+         lastJumpTime = now
+         h:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+         if h:GetState() == Enum.HumanoidStateType.Jumping then
+            h:ChangeState(Enum.HumanoidStateType.Freefall)
+         end
          h:ChangeState(Enum.HumanoidStateType.Jumping)
-         task.wait(0.25)
-         canJump = true
       end
+   end)
+end
+
+local function DisableInfJump()
+   if infJumpConn then
+      infJumpConn:Disconnect()
+      infJumpConn = nil
    end
-end)
+end
 
 Tab:CreateToggle({
    Name = "Elite Inf-Jump",
@@ -460,23 +477,73 @@ Tab:CreateToggle({
    Flag = "InfJump",
    Callback = function(Value)
       _ij = Value
-      _G.EliteLog("Infinite Jump: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
+      Log("Infinite Jump: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
+      if Value then
+         EnableInfJump()
+      else
+         DisableInfJump()
+      end
    end,
 })
 
 -- [ 4. NOCLIP ENGINE ]
-RunService.Stepped:Connect(function()
-   if _nc then
-      local c = LP.Character
-      if c then
-         for _, part in ipairs(c:GetDescendants()) do
-            if part:IsA("BasePart") and part.CanCollide then
-               part.CanCollide = false
-            end
+local function ClearNoclipState(restoreCollisions)
+   if noclipStepConn then noclipStepConn:Disconnect() noclipStepConn = nil end
+   if noclipAddConn then noclipAddConn:Disconnect() noclipAddConn = nil end
+   if noclipRemConn then noclipRemConn:Disconnect() noclipRemConn = nil end
+
+   if restoreCollisions then
+      for part, wasCollidable in pairs(origCanCollide) do
+         if part and part.Parent then
+            part.CanCollide = wasCollidable
          end
       end
    end
-end)
+
+   table.clear(noclipParts)
+   table.clear(origCanCollide)
+end
+
+local function RegisterNoclipPart(inst)
+   if inst:IsA("BasePart") and origCanCollide[inst] == nil then
+      origCanCollide[inst] = inst.CanCollide
+      table.insert(noclipParts, inst)
+      inst.CanCollide = false
+   end
+end
+
+local function EnableNoclipForChar(charObj)
+   ClearNoclipState(false)
+   if not charObj then return end
+
+   for _, desc in ipairs(charObj:GetDescendants()) do
+      RegisterNoclipPart(desc)
+   end
+
+   noclipAddConn = charObj.DescendantAdded:Connect(RegisterNoclipPart)
+   noclipRemConn = charObj.DescendantRemoving:Connect(function(desc)
+      if origCanCollide[desc] ~= nil then
+         origCanCollide[desc] = nil
+         local idx = table.find(noclipParts, desc)
+         if idx then table.remove(noclipParts, idx) end
+      end
+   end)
+
+   noclipStepConn = RunService.Stepped:Connect(function()
+      if not _nc then return end
+      for i = #noclipParts, 1, -1 do
+         local part = noclipParts[i]
+         if part and part.Parent then
+            if part.CanCollide then
+               part.CanCollide = false
+            end
+         else
+            table.remove(noclipParts, i)
+            origCanCollide[part] = nil
+         end
+      end
+   end)
+end
 
 Tab:CreateToggle({
    Name = "Elite Noclip",
@@ -484,21 +551,35 @@ Tab:CreateToggle({
    Flag = "NoclipToggle",
    Callback = function(Value)
       _nc = Value
-      _G.EliteLog("Noclip: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
-      if not Value then
-         local c = LP.Character
-         if c then
-            for _, p in ipairs(c:GetDescendants()) do
-               if p:IsA("BasePart") then p.CanCollide = true end
-            end
-         end
+      Log("Noclip: " .. (Value and "Enabled" or "Disabled"), Value and "success" or "warn")
+      if Value then
+         EnableNoclipForChar(LP.Character)
+      else
+         ClearNoclipState(true)
       end
    end,
 })
 
--- ELITE TP-WALK (CFrame Speed)
-local TPWalkConnection
-local TPWalkSpeed = 2
+-- [ 5. ELITE TP-WALK (Frame-Rate Normalized CFrame Speed) ]
+local function EnableTPWalk()
+   if tpWalkConn then tpWalkConn:Disconnect() end
+   tpWalkConn = RunService.PreSimulation:Connect(function(rawDt)
+      if not _tpWalk or _f then return end
+      local _, root, humNow = GetCharParts()
+      if root and humNow and humNow.Health > 0 and not humNow.Sit and humNow.MoveDirection.Magnitude > 0 then
+         local dt = math.min(rawDt, 0.1)
+         -- Equivalent to (_tpWalkSpeed / 10) per frame at 60 FPS
+         root.CFrame = root.CFrame + (humNow.MoveDirection * (_tpWalkSpeed * 6) * dt)
+      end
+   end)
+end
+
+local function DisableTPWalk()
+   if tpWalkConn then
+      tpWalkConn:Disconnect()
+      tpWalkConn = nil
+   end
+end
 
 Tab:CreateSlider({
    Name = "Elite TP-Walk Speed",
@@ -506,31 +587,68 @@ Tab:CreateSlider({
    Increment = 0.1,
    Suffix = "Mult",
    CurrentValue = 2,
+   Flag = "TPWalkSpeed",
    Callback = function(Value)
-      TPWalkSpeed = Value
+      _tpWalkSpeed = Value
    end,
 })
 
 Tab:CreateToggle({
    Name = "Elite TP-Walk",
    CurrentValue = false,
+   Flag = "TPWalkToggle",
    Callback = function(Value)
+      _tpWalk = Value
       _G.TPWalkEnabled = Value
-      if TPWalkConnection then TPWalkConnection:Disconnect() TPWalkConnection = nil end
-
       if Value then
-         _G.EliteLog("TP-Walk Enabled", "success")
-         TPWalkConnection = RunService.PreSimulation:Connect(function()
-            local Char = LP.Character
-            local Root = Char and Char:FindFirstChild("HumanoidRootPart")
-            local Hum = Char and Char:FindFirstChildOfClass("Humanoid")
-
-            if Root and Hum and Hum.MoveDirection.Magnitude > 0 then
-               Root.CFrame = Root.CFrame + (Hum.MoveDirection * (TPWalkSpeed / 10))
-            end
-         end)
+         Log("TP-Walk Enabled (Bypass Mode)", "success")
+         EnableTPWalk()
       else
-         _G.EliteLog("TP-Walk Disabled", "info")
+         DisableTPWalk()
+         Log("TP-Walk Disabled", "info")
       end
    end,
 })
+
+-- [ 6. CHARACTER LIFECYCLE & RELOAD CLEANUP ]
+table.insert(globalConns, LP.CharacterAdded:Connect(function(newChar)
+   local r = newChar:WaitForChild("HumanoidRootPart", 10)
+   local h = newChar:FindFirstChildOfClass("Humanoid") or newChar:WaitForChild("Humanoid", 10)
+   if not (r and h) then return end
+
+   defaultWS = h.WalkSpeed or 16
+   defaultJP = h.JumpPower or 50
+   defaultUseJP = h.UseJumpPower ~= false
+
+   if customWS then
+      h.WalkSpeed = customWS
+   end
+   if customJP then
+      h.UseJumpPower = true
+      h.JumpPower = customJP
+   end
+
+   if _nc then
+      EnableNoclipForChar(newChar)
+   end
+
+   if _f then
+      task.wait(0.1)
+      if _f then StartFly() end
+   end
+end))
+
+_G._EliteMovementCleanup = function()
+   _f = false
+   _nc = false
+   _ij = false
+   _tpWalk = false
+   CleanFly()
+   ClearNoclipState(true)
+   DisableInfJump()
+   DisableTPWalk()
+   for _, conn in ipairs(globalConns) do
+      if conn then conn:Disconnect() end
+   end
+   table.clear(globalConns)
+end
