@@ -1,767 +1,1195 @@
--- PART CONTROL
-Tab:CreateSection("KillBrick Manipulate")
+-- Part.lua - Elite-Utility-Hub (Production)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
 
+local LP = Players.LocalPlayer
+local Tab = _G.PartTab
+if not Tab then return warn("Elite-Hub: PartTab not found!") end
 
--- [[ ELITE KILL-BRICK IMMUNITY V3: BRUTE-FORCE SENSOR ]]
-local KillBrickLoop = nil
-local CheckpointSafeTags = {"checkpoint", "spawn", "stage", "reset", "teleport", "pad", "flag", "win", "end"}
-
--- Helper: Brute-force toggle character touch
-local function ToggleTouch(state)
-    local char = LP.Character
-    if char then
-        for _, p in pairs(char:GetDescendants()) do
-            if p:IsA("BasePart") then
-                p.CanTouch = state
-            end
-        end
-    end
+-- Clean up previous execution on reload
+if type(_G._ElitePartCleanup) == "function" then
+   pcall(_G._ElitePartCleanup)
 end
 
-Tab:CreateToggle({
-   Name = "Elite Kill-Brick Immunity",
-   CurrentValue = false,
-   Callback = function(Value)
-      _G.KillBrickEnabled = Value
-      
-      -- Cleanup
-      if KillBrickLoop then KillBrickLoop:Disconnect() end
-      
-      if Value then
-         _G.EliteLog("Immunity: Brute-Force Sensor Active", "success")
-         
-         -- Notifications
-         local msg = "Kill-Brick Immunity: ENABLED"
-         game:GetService("StarterGui"):SetCore("SendNotification", {
-             Title = "Elite Hub",
-             Text = msg,
-             Duration = 3,
-             Icon = "rbxassetid://4483362458"
-         })
+local function Log(msg, level)
+   if type(_G.EliteLog) == "function" then
+      pcall(_G.EliteLog, msg, level)
+   end
+end
 
-         -- START THE SENSOR LOOP
-         KillBrickLoop = game:GetService("RunService").Heartbeat:Connect(function()
-            if not _G.KillBrickEnabled then return end
-            
-            local char = LP.Character
-            local root = char and char:FindFirstChild("HumanoidRootPart")
-            if not root then return end
+local function GetGuiParent()
+   return (gethui and gethui()) or CoreGui
+end
 
-            -- 1. DEFINE THE SENSOR BOX (At player's feet)
-            local sensorPos = root.Position - Vector3.new(0, 3, 0)
-            local sensorSize = Vector3.new(4, 4, 4) -- Large enough to detect buried parts
-            
-            local params = OverlapParams.new()
-            params.FilterDescendantsInstances = {char}
-            params.FilterType = Enum.RaycastFilterType.Exclude
+local globalConns = {}
 
-            -- 2. THE BRUTE-FORCE SCAN (Sees through everything)
-            local nearbyParts = workspace:GetPartBoundsInBox(CFrame.new(sensorPos), sensorSize, params)
-            
-            local overCheckpoint = false
-            for _, part in pairs(nearbyParts) do
-               -- Check if it's a SpawnLocation or matches safe keywords
-               if part:IsA("SpawnLocation") then
-                  overCheckpoint = true
-                  break
-               end
-               
-               local name = part.Name:lower()
-               for _, tag in pairs(CheckpointSafeTags) do
-                  if name:find(tag) then
-                     overCheckpoint = true
-                     break
-                  end
-               end
-               if overCheckpoint then break end
-            end
+-- [ 1. KILL-BRICK IMMUNITY (FULL-BODY SENSOR + CUSTOM SAFE TAGS) ]
+local KillBrickLoop = nil
+local _killBrickEnabled = false
+local DefaultSafeTags = { "checkpoint", "spawn", "stage", "reset", "teleport", "pad", "flag", "win", "end" }
+local CustomSafeTags = {}
+local origCharTouch = setmetatable({}, { __mode = "k" })
 
-            -- 3. STATE SWITCHING
-            -- If we are touching a checkpoint, ENABLE touch. Otherwise, DISABLE it.
-            if overCheckpoint then
-               ToggleTouch(true)
-            else
-               ToggleTouch(false)
-            end
-            
-            -- 4. FALLBACK: FireTouchInterest (Ensures 100% registration on executors that support it)
-            if overCheckpoint and firetouchinterest then
-               for _, part in pairs(nearbyParts) do
-                  firetouchinterest(root, part, 0)
-                  firetouchinterest(root, part, 1)
-               end
-            end
-         end)
-      else
-         _G.EliteLog("Immunity: Disabled", "info")
-         ToggleTouch(true)
-         
-         game:GetService("StarterGui"):SetCore("SendNotification", {
-             Title = "Elite Hub",
-             Text = "Kill-Brick Immunity: DISABLED",
-             Duration = 3
-         })
+local function RestoreCharTouch()
+   for part, wasTouch in pairs(origCharTouch) do
+      if part and part.Parent then
+         part.CanTouch = wasTouch
       end
-   end,
-})
+   end
+   table.clear(origCharTouch)
+end
 
-Tab:CreateSection("Part Manipulate")
+local function SetCharTouch(state)
+   local char = LP.Character
+   if not char then return end
+   for _, p in ipairs(char:GetDescendants()) do
+      if p:IsA("BasePart") then
+         if origCharTouch[p] == nil then
+            origCharTouch[p] = p.CanTouch
+         end
+         p.CanTouch = state
+      end
+   end
+end
 
--- Part.lua: Elite Part Control (Anti-Void Edition)
-local RunService = game:GetService("RunService")
-local LP = _G.LP
+local function IsSafePart(part)
+   if part:IsA("SpawnLocation") then return true end
+   local lowerName = string.lower(part.Name)
+   for _, tag in ipairs(DefaultSafeTags) do
+      if string.find(lowerName, tag, 1, true) then return true end
+   end
+   for _, tag in ipairs(CustomSafeTags) do
+      if tag ~= "" and string.find(lowerName, tag, 1, true) then return true end
+   end
+   return false
+end
 
--- State
-_G.ElitePartSpeed = 100
+local function EnableKillBrickImmunity()
+   if KillBrickLoop then KillBrickLoop:Disconnect() end
+   KillBrickLoop = RunService.Heartbeat:Connect(function()
+      if not _killBrickEnabled then return end
+      local char = LP.Character
+      local root = char and char:FindFirstChild("HumanoidRootPart")
+      if not root then return end
+
+      local params = OverlapParams.new()
+      params.FilterDescendantsInstances = { char }
+      params.FilterType = Enum.RaycastFilterType.Exclude
+
+      -- Full-body sensor covering feet, torso, and head hazards
+      local nearby = workspace:GetPartBoundsInBox(root.CFrame, Vector3.new(6, 8, 6), params)
+      local safeHits = {}
+      for _, part in ipairs(nearby) do
+         if IsSafePart(part) then
+            table.insert(safeHits, part)
+         end
+      end
+
+      -- Keep character CanTouch OFF against hazards; firetouchinterest only on verified safe parts
+      SetCharTouch(false)
+      if #safeHits > 0 and type(firetouchinterest) == "function" then
+         for _, safePart in ipairs(safeHits) do
+            pcall(function()
+               firetouchinterest(root, safePart, 0)
+               firetouchinterest(root, safePart, 1)
+            end)
+         end
+      elseif #safeHits > 0 then
+         -- Fallback for executors without firetouchinterest: briefly re-enable touch over safe pad
+         SetCharTouch(true)
+      end
+   end)
+end
+
+local function DisableKillBrickImmunity()
+   if KillBrickLoop then KillBrickLoop:Disconnect() KillBrickLoop = nil end
+   RestoreCharTouch()
+end
+
+-- [ 2. LOOSE PART CACHE (ZERO PER-FRAME WORKSPACE SCANS) ]
+local LoosePartsMap = setmetatable({}, { __mode = "k" }) -- [BasePart] = true
+local PartOrigProps = setmetatable({}, { __mode = "k" }) -- [BasePart] = { CanCollide, CanTouch, CanQuery }
+local PartConstraints = setmetatable({}, { __mode = "k" }) -- [BasePart] = { att, pos, ori }
+
+local function IsCharacterDescendant(inst)
+   local model = inst:FindFirstAncestorOfClass("Model")
+   while model do
+      if Players:GetPlayerFromCharacter(model) or model:FindFirstChildOfClass("Humanoid") then
+         return true
+      end
+      model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model")
+   end
+   return false
+end
+
+local function TrackLooseCandidate(inst)
+   if inst:IsA("BasePart") and not inst:IsA("Terrain") and not inst:IsA("Seat") and not inst:IsA("VehicleSeat") then
+      if not inst.Anchored and not IsCharacterDescendant(inst) then
+         LoosePartsMap[inst] = true
+      else
+         LoosePartsMap[inst] = nil
+      end
+   end
+end
+
+for _, d in ipairs(workspace:GetDescendants()) do
+   TrackLooseCandidate(d)
+end
+
+table.insert(globalConns, workspace.DescendantAdded:Connect(TrackLooseCandidate))
+table.insert(globalConns, workspace.DescendantRemoving:Connect(function(inst)
+   LoosePartsMap[inst] = nil
+   PartOrigProps[inst] = nil
+   PartConstraints[inst] = nil
+end))
+
+-- [ 3. PART CONTROL STATES & PHYSICS ENGINE ]
+_G.ElitePartSpeed = 65
 _G.ElitePartRange = 150
-_G.EliteSwarmEnabled = false
-_G.EliteOrbitEnabled = false
-
--- Customization
 _G.EliteOrbitRadius = 20
 _G.EliteOrbitHeight = 5
 _G.EliteOrbitSpeed = 4
+_G.EliteBlastPower = 220
 
--- The "Elite" Physics Engine
--- This function is the secret to stopping parts from falling into the void.
-local function ForceMovePart(part, targetPos)
-    if not part or not part.Parent then return end
-    
-    -- 1. GHOST LOGIC (Remains for Noclip & Smooth Cam)
-    part.CanCollide = false
-    part.CanTouch = false 
-    part.CanQuery = false 
-    
-    -- 2. THE NETWORK OWNERSHIP "CLAIM"
-    -- This specific vertical pulse (28.5) is a known "Netless" bypass. 
-    -- It tricks the server into thinking the part is active on your client.
-    -- We add a tiny 'math.sin' jitter to keep the part "awake" in the physics engine.
-    local netlessClaim = Vector3.new(0, 28.5 + (math.sin(tick() * 20) * 0.1), 0)
-    
-    -- 3. THE BEAST PHYSICS
-    local currentPos = part.Position
-    local direction = (targetPos - currentPos)
-    local distance = direction.Magnitude
-    
-    -- We calculate the speed based on your "Part Speed" slider
-    -- Multiplier of 20 makes it "Magnetic" so it doesn't drift
-    local speedPower = _G.ElitePartSpeed or 35
-    local moveVelocity = direction * (speedPower * 0.5)
-
-    -- 4. APPLYING THE FORCE
-    -- We combine the Move Velocity with the Netless Claim.
-    -- This fights gravity AND claims ownership at the same time.
-    if distance > 100 then
-        -- If part is very far, use "Lunge" velocity to bring it back instantly
-        part.AssemblyLinearVelocity = direction.Unit * 200 + netlessClaim
-    else
-        -- Close range "Sticky" physics
-        part.AssemblyLinearVelocity = moveVelocity + netlessClaim
-    end
-    
-    -- 5. STABILIZATION
-    -- Stops the parts from spinning/flinging while being claimed
-    part.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
-end
-
--- Efficient Part Scanner
-local function GetParts()
-    local char = LP.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return {} end
-    
-    local found = {}
-    -- We use a simple loop for reliability since "Lag Free" was a concern
-    for _, v in ipairs(workspace:GetDescendants()) do
-        if v:IsA("BasePart") and not v.Anchored and not v:IsDescendantOf(char) then
-            local dist = (v.Position - hrp.Position).Magnitude
-            if dist <= _G.ElitePartRange then
-                -- Ignore other players
-                if not v:FindFirstAncestorOfClass("Model") or not v:FindFirstAncestorOfClass("Model"):FindFirstChild("Humanoid") then
-                    table.insert(found, v)
-                end
-            end
-        end
-    end
-    return found, hrp
-end
-
-local function CleanupParts()
-    local char = LP.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    
-    -- Scan one last time to reset everything in range
-    for _, v in ipairs(workspace:GetDescendants()) do
-        if v:IsA("BasePart") and not v.Anchored then
-            local dist = (v.Position - hrp.Position).Magnitude
-            if dist <= (_G.ElitePartRange + 50) then -- Slightly larger range for safety
-                -- Reset Physics
-                v.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-                v.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
-                
-                -- Restore Collisions/Interaction
-                v.CanCollide = true
-                v.CanTouch = true
-                v.CanQuery = true
-            end
-        end
-    end
-end
-
--- SWARM FEATURE (Fixed Disable)
-Tab:CreateToggle({
-    Name = "Elite Prop Swarm",
-    CurrentValue = false,
-    Callback = function(Value)
-        _G.EliteSwarmEnabled = Value
-        if Value then
-            _G.EliteOrbitEnabled = false
-            _G.EliteLog("Swarm: Aggressive Physics Active", "Info")
-            
-            task.spawn(function()
-                while _G.EliteSwarmEnabled do
-                   local parts, hrp = GetParts()
-                   local targetHRP = _G.GetEliteTarget() or hrp -- Victim if targeted, else You
-                    
-                   if targetHRP and targetHRP.Parent then
-                       -- No math needed, just a direct point on the victim
-                       local target = targetHRP.Position + Vector3.new(0, 2, 0)
-                        
-                       for _, part in ipairs(parts) do
-                           ForceMovePart(part, target)
-                       end
-                   end
-                    RunService.Heartbeat:Wait()
-                end
-                -- Cleanup when the 'while' loop breaks
-                CleanupParts()
-            end)
-        else
-            -- Ensure cleanup runs immediately on toggle off
-            CleanupParts()
-        end
-    end,
-})
-
--- ORBIT FEATURE (Fixed Disable)
-Tab:CreateToggle({
-    Name = "Elite Part Orbit",
-    CurrentValue = false,
-    Callback = function(Value)
-        _G.EliteOrbitEnabled = Value
-        if Value then
-            _G.EliteSwarmEnabled = false
-            _G.EliteLog("Orbit: Aggressive Physics Active", "Info")
-            
-            task.spawn(function()
-                local angle = 0
-                while _G.EliteOrbitEnabled do
-                    angle = angle + (0.05 * _G.EliteOrbitSpeed)
-                    local parts, hrp = GetParts()
-                    local targetHRP = _G.GetEliteTarget() or hrp -- Victim if targeted, else You
-                    
-                    if targetHRP and targetHRP.Parent then
-                        local count = #parts
-                        for i, part in ipairs(parts) do
-                            local step = (math.pi * 2) / count
-                            local pAngle = angle + (i * step)
-                            
-                            -- THE MATH: Centered on targetHRP.Position instead of hrp.Position
-                            local target = targetHRP.Position + Vector3.new(
-                                math.cos(pAngle) * _G.EliteOrbitRadius,
-                                _G.EliteOrbitHeight,
-                                math.sin(pAngle) * _G.EliteOrbitRadius
-                            )
-                            
-                            ForceMovePart(part, target)
-                        end
-                    end
-                    RunService.Heartbeat:Wait()
-                end
-                -- Cleanup when the 'while' loop breaks
-                CleanupParts()
-            end)
-        else
-            -- Ensure cleanup runs immediately on toggle off
-            CleanupParts()
-        end
-    end,
-})
-
--- Section: Customize Parts
-Tab:CreateSection("Customize Control")
-
-Tab:CreateSlider({
-    Name = "Part Control Range",
-    Range = {50, 2000},
-    Increment = 50,
-    Suffix = "Studs",
-    CurrentValue = 150,
-    Callback = function(Value)
-        _G.ElitePartRange = Value
-    end,
-})
-
-Tab:CreateSlider({
-    Name = "Part Move Force (Speed)",
-    Range = {10, 200},
-    Increment = 5,
-    Suffix = "Power",
-    CurrentValue = 35,
-    Callback = function(Value)
-        -- This directly controls the '35' multiplier in your ForceMovePart logic
-        _G.ElitePartSpeed = Value
-    end,
-})
-
-Tab:CreateSlider({
-    Name = "Orbit Radius",
-    Range = {5, 150},
-    Increment = 5,
-    Suffix = "Studs",
-    CurrentValue = 20,
-    Callback = function(Value)
-        _G.EliteOrbitRadius = Value
-    end,
-})
-
-Tab:CreateSlider({
-    Name = "Orbit Height",
-    Range = {-20, 100},
-    Increment = 1,
-    Suffix = "Studs",
-    CurrentValue = 5,
-    Callback = function(Value)
-        _G.EliteOrbitHeight = Value
-    end,
-})
-
-Tab:CreateSlider({
-    Name = "Orbit Speed",
-    Range = {1, 50},
-    Increment = 1,
-    Suffix = "x",
-    CurrentValue = 4,
-    Callback = function(Value)
-        _G.EliteOrbitSpeed = Value
-    end,
-})
-
-
-
--- Section: Elite Shapes (Ultra-Detail & Auto-Sizer Edition)
-Tab:CreateSection("Elite Shapes")
-
+_G.EliteSwarmEnabled = false
+_G.EliteOrbitEnabled = false
+_G.EliteVortexEnabled = false
+_G.EliteMeteorEnabled = false
 _G.EliteShapeEnabled = false
+
 _G.EliteCurrentShape = "Halo"
-local PartRegistry = {} -- Maps [Part Instance] to [Static Index]
-local NextAvailableSlot = 1
-
-
-Tab:CreateDropdown({
-    Name = "Select Elite Shape",
-    Options = {"Halo", "Wings", "Shield", "Cross"},
-    CurrentOption = {"Halo"},
-    MultipleOptions = false,
-    Callback = function(Option)
-        _G.EliteCurrentShape = Option[1]
-        _G.EliteLog("Shape Set: " .. Option[1], "Info")
-    end,
-})
-
--- Ensure this variable exists before the toggle is created so the script doesn't error
-_G.EliteCurrentShape = _G.EliteCurrentShape or "Halo" 
 _G.EliteShapeScale = 1
+_G.EliteShapeSpin = 2
+_G.EliteShapePulse = 0
+_G.EliteShapeAlign = true
 _G.EliteShapeX = 0
 _G.EliteShapeY = 0
 _G.EliteShapeZ = 0
 
+local _activeMode = nil -- nil | "Swarm" | "Orbit" | "Vortex" | "Meteor" | "Shapes"
+local _expandSimRadius = true
+local _onlyOwnedParts = false
+local _skipFriends = false
+local _skipTeam = false
+local _quickHudEnabled = false
+
+local PartRegistry = {}
+local NextAvailableSlot = 1
+local activeModeConn = nil
+local isSyncingToggles = false
+
+local function ReleaseSinglePart(part, zeroVel)
+   local cData = PartConstraints[part]
+   if cData then
+      if cData.pos and cData.pos.Parent then cData.pos:Destroy() end
+      if cData.ori and cData.ori.Parent then cData.ori:Destroy() end
+      if cData.att and cData.att.Parent then cData.att:Destroy() end
+      PartConstraints[part] = nil
+   end
+
+   local orig = PartOrigProps[part]
+   if part and part.Parent then
+      if orig then
+         part.CanCollide = orig.CanCollide
+         part.CanTouch = orig.CanTouch
+         part.CanQuery = orig.CanQuery
+      end
+      if zeroVel then
+         pcall(function()
+            part.AssemblyLinearVelocity = Vector3.zero
+            part.AssemblyAngularVelocity = Vector3.zero
+         end)
+      end
+   end
+   PartOrigProps[part] = nil
+end
+
+local function CleanupAllControlledParts(zeroVel)
+   for part in pairs(PartConstraints) do
+      ReleaseSinglePart(part, zeroVel)
+   end
+   for part in pairs(PartOrigProps) do
+      ReleaseSinglePart(part, zeroVel)
+   end
+   table.clear(PartRegistry)
+   NextAvailableSlot = 1
+end
+
+local function GetControlledParts(myHrp)
+   local found = {}
+   local myPos = myHrp.Position
+   local maxRange = _G.ElitePartRange
+
+   for part in pairs(LoosePartsMap) do
+      if not part or not part.Parent or part.Anchored or IsCharacterDescendant(part) then
+         LoosePartsMap[part] = nil
+         ReleaseSinglePart(part, false)
+      else
+         local dist = (part.Position - myPos).Magnitude
+         if dist <= maxRange then
+            local ownedOk = true
+            if _onlyOwnedParts and type(isnetworkowner) == "function" then
+               local ok, owned = pcall(isnetworkowner, part)
+               ownedOk = (not ok) or owned
+            end
+            if ownedOk then
+               table.insert(found, part)
+            else
+               ReleaseSinglePart(part, false)
+            end
+         else
+            ReleaseSinglePart(part, false)
+         end
+      end
+   end
+   return found
+end
+
+local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCollision)
+   if not part or not part.Parent then return end
+
+   if not PartOrigProps[part] then
+      PartOrigProps[part] = {
+         CanCollide = part.CanCollide,
+         CanTouch = part.CanTouch,
+         CanQuery = part.CanQuery,
+      }
+   end
+
+   local collideState = (enableCollision == true)
+   if part.CanCollide ~= collideState then part.CanCollide = collideState end
+   if part.CanTouch then part.CanTouch = false end
+   if part.CanQuery then part.CanQuery = false end
+
+   local cData = PartConstraints[part]
+   if not cData or not cData.att or not cData.att.Parent then
+      local att = Instance.new("Attachment")
+      att.Name = "ElitePartAtt"
+      att.Parent = part
+
+      local ap = Instance.new("AlignPosition")
+      ap.Name = "ElitePartPos"
+      ap.Mode = Enum.PositionAlignmentMode.OneAttachment
+      ap.Attachment0 = att
+      ap.RigidityEnabled = false
+      ap.Position = part.Position
+      ap.Parent = part
+
+      local ao = Instance.new("AlignOrientation")
+      ao.Name = "ElitePartOri"
+      ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
+      ao.Attachment0 = att
+      ao.AlignType = Enum.AlignType.AllAxes
+      ao.RigidityEnabled = false
+      ao.CFrame = part.CFrame.Rotation
+      ao.Parent = part
+
+      cData = { att = att, pos = ap, ori = ao }
+      PartConstraints[part] = cData
+   end
+
+   local mass = math.max(part.AssemblyMass, 1)
+   local fLimit = math.min(mass * 3200, 1e6)
+   local spd = speedOverride or _G.ElitePartSpeed
+
+   cData.pos.MaxForce = fLimit
+   cData.pos.MaxVelocity = spd * 3
+   cData.pos.Responsiveness = math.clamp(12 + spd * 0.25, 12, 55)
+   cData.pos.Position = targetPos
+
+   if targetRot and _G.EliteShapeAlign then
+      cData.ori.Enabled = true
+      cData.ori.MaxTorque = fLimit
+      cData.ori.MaxAngularVelocity = 40
+      cData.ori.Responsiveness = 25
+      cData.ori.CFrame = targetRot
+   else
+      cData.ori.Enabled = false
+   end
+end
+
+-- [ 4. SHAPE MATH GENERATORS ]
+local GOLDEN_ANGLE = math.pi * (3 - math.sqrt(5))
+
+local function ComputeShapeTarget(i, virtualCount, totalScale, tCF, masterOffset, partSizeMag, nowTime)
+   local shape = _G.EliteCurrentShape
+   local spin = _G.EliteShapeSpin
+   local pulse = 1 + (math.sin(nowTime * 3) * _G.EliteShapePulse * 0.25)
+   local scale = totalScale * pulse
+   local spacing = math.clamp(partSizeMag * 0.4, 1.5, 10)
+   local idx0 = i - 1 -- 0-based index prevents off-by-one row/wing bugs
+
+   local localPos = Vector3.zero
+   local localRot = CFrame.identity
+
+   if shape == "Halo" then
+      local angle = (idx0 * (math.pi * 2 / virtualCount)) + (nowTime * spin)
+      local tiltCF = CFrame.Angles(math.sin(nowTime * 0.6) * 0.15, 0, math.cos(nowTime * 0.6) * 0.15)
+      local auraR = math.sin(i * 1.5) * 0.6
+      local auraY = math.cos(i * 1.5) * 0.4
+      local r = (4 + spacing * 0.3 + auraR) * scale
+      local p = (tiltCF * CFrame.new(math.cos(angle) * r, (5 + auraY) * scale, math.sin(angle) * r)).Position
+      localPos = p
+      localRot = CFrame.lookAlong(Vector3.zero, Vector3.new(-math.sin(angle), 0, math.cos(angle)))
+
+   elseif shape == "Wings" then
+      local side = (idx0 % 2 == 0) and 1 or -1
+      local wingIdx = math.floor(idx0 / 2)
+      local halfCount = math.max(math.floor(virtualCount / 2), 1)
+      local progress = wingIdx / halfCount
+
+      local wristX = 4 * scale
+      local wristY = 6 * scale
+      local tipX = 12 * scale
+      local baseX, baseY
+      if progress < 0.4 then
+         local p = progress / 0.4
+         baseX = side * (1.5 + wristX * p)
+         baseY = math.sin(p * math.pi * 0.5) * wristY
+      else
+         local p = (progress - 0.4) / 0.6
+         baseX = side * (1.5 + wristX + (tipX - wristX) * p)
+         baseY = wristY - math.sin(p * math.pi * 0.5) * (wristY * 1.5)
+      end
+
+      local tier = idx0 % 3
+      local flap = math.sin(nowTime * (2 + spin)) * (progress * 4.5) * scale
+      local xOff, yOff, zOff = 0, 0, 0
+      if tier == 0 then
+         yOff, zOff = 1 * scale, 0.5 * scale
+      elseif tier == 1 then
+         xOff, yOff, zOff = side * -1 * scale, -1.5 * scale, 1 * scale
+      else
+         xOff, yOff, zOff = side * -0.5 * scale, -4 * scale, 1.5 * scale
+      end
+
+      localPos = Vector3.new(baseX + xOff, baseY + yOff + 2 * scale, 1.8 * scale + (side * flap) + zOff)
+      localRot = CFrame.Angles(0, side * math.rad(15), side * math.rad(-25))
+
+   elseif shape == "Shield" then
+      local sideCount = math.floor(math.sqrt(virtualCount)) -- 10
+      local r = idx0 % sideCount
+      local c = math.floor(idx0 / sideCount)
+      local nx = (r / math.max(sideCount - 1, 1)) - 0.5
+      local ny = (c / math.max(sideCount - 1, 1)) - 0.5
+      local x = nx * (7 * spacing * scale)
+      local y = ny * (9 * spacing * scale)
+
+      if ny < 0.1 then
+         local taper = math.clamp((ny + 0.5) / 0.6, 0, 1)
+         x = x * math.pow(taper, 0.6)
+      end
+      if ny > 0.4 then
+         y = y + math.cos(nx * math.pi) * (1 * scale)
+      end
+      local zCurve = math.cos(nx * math.pi) * (1.5 * scale)
+      localPos = Vector3.new(x, y + 1 * scale, -5 * scale - zCurve)
+      localRot = CFrame.Angles(0, math.rad(nx * 25), 0)
+
+   elseif shape == "Cross" then
+      local vLimit = math.floor(virtualCount * 0.7)
+      local xD = ((idx0 % 2 == 0) and 1 or -1) * (partSizeMag * 0.15)
+      if i <= vLimit then
+         local py = (((i / vLimit) * 12) - 4) * scale
+         localPos = Vector3.new(xD, py, 3 * scale)
+      else
+         local barIdx = i - vLimit
+         local px = (((barIdx / math.max(virtualCount - vLimit, 1)) * 8) - 4) * scale
+         localPos = Vector3.new(px, 5 * scale, 3 * scale)
+      end
+
+   elseif shape == "Sphere" then
+      local yUnit = 1 - 2 * ((i - 0.5) / virtualCount)
+      local radXZ = math.sqrt(math.max(0, 1 - yUnit * yUnit))
+      local theta = (i * GOLDEN_ANGLE) + (nowTime * spin)
+      local R = 9 * scale
+      localPos = Vector3.new(math.cos(theta) * radXZ * R, yUnit * R + 2 * scale, math.sin(theta) * radXZ * R)
+      if localPos.Magnitude > 0.01 then
+         localRot = CFrame.lookAlong(Vector3.zero, localPos.Unit)
+      end
+
+   elseif shape == "Tornado" then
+      local hNorm = idx0 / math.max(virtualCount - 1, 1)
+      local r = (2.5 + 11.5 * math.pow(hNorm, 1.35)) * scale
+      local y = (-2 + hNorm * 24) * scale
+      local ang = (hNorm * math.pi * 6) - (nowTime * spin * (1.8 - 0.6 * hNorm))
+      localPos = Vector3.new(math.cos(ang) * r, y, math.sin(ang) * r)
+      localRot = CFrame.lookAlong(Vector3.zero, Vector3.new(-math.sin(ang), 0.25, math.cos(ang)).Unit)
+
+   elseif shape == "Crown" then
+      local ringCount = math.max(1, math.floor(virtualCount * 0.55))
+      local r = 4.8 * scale
+      local spinOff = nowTime * spin * 0.7
+      if i <= ringCount then
+         local ang = (i / ringCount) * math.pi * 2 + spinOff
+         localPos = Vector3.new(math.cos(ang) * r, 4.8 * scale, math.sin(ang) * r)
+         localRot = CFrame.lookAlong(Vector3.zero, Vector3.new(-math.sin(ang), 0, math.cos(ang)))
+      else
+         local pIdx = i - ringCount
+         local pTot = math.max(1, virtualCount - ringCount)
+         local ang = (pIdx / pTot) * math.pi * 2
+         local peak = 1 - math.abs(2 * (((ang * 5 / (math.pi * 2)) % 1)) - 1)
+         local aRot = ang + spinOff
+         localPos = Vector3.new(math.cos(aRot) * r, (5.2 + peak * 3.2) * scale, math.sin(aRot) * r)
+      end
+
+   elseif shape == "DNA Helix" then
+      local mod = idx0 % 5
+      local pairIdx = math.floor(idx0 / 5)
+      local maxPairs = math.max(1, math.floor((virtualCount - 1) / 5))
+      local tNorm = pairIdx / maxPairs
+      local y = ((tNorm - 0.5) * 18 + 3) * scale
+      local ang = (tNorm * math.pi * 4) + (nowTime * spin)
+      local r = 4.8 * scale
+      if mod == 0 or mod == 1 then
+         local phase = (mod == 0) and 0 or math.pi
+         localPos = Vector3.new(math.cos(ang + phase) * r, y, math.sin(ang + phase) * r)
+      else
+         local frac = (mod - 3) * 0.45
+         localPos = Vector3.new(math.cos(ang) * r * frac, y, math.sin(ang) * r * frac)
+      end
+      localRot = CFrame.Angles(0, -ang, 0)
+   end
+
+   local worldCF = tCF * masterOffset * CFrame.new(localPos) * localRot
+   return worldCF.Position, worldCF.Rotation
+end
+
+-- [ 5. TARGETING SYSTEM (AUTO-REFRESH + FRIEND/TEAM SKIP) ]
+_G.EliteTargetEnabled = false
+_G.EliteTargetName = ""
+local PlayerDropdown = nil
+local knownFriends = {}
+
+task.spawn(function()
+   pcall(function()
+      local pages = Players:GetFriendsAsync(LP.UserId)
+      while true do
+         for _, item in ipairs(pages:GetCurrentPage()) do
+            knownFriends[item.Id] = true
+         end
+         if pages.IsFinished then break end
+         pages:AdvanceToNextPageAsync()
+      end
+   end)
+end)
+
+local function IsTargetablePlayer(plr)
+   if not plr or plr == LP then return false end
+   if _skipFriends and knownFriends[plr.UserId] then return false end
+   if _skipTeam and LP.Team ~= nil and plr.Team == LP.Team then return false end
+   return true
+end
+
+local function RefreshPlayers(silent)
+   local pList = {}
+   for _, v in ipairs(Players:GetPlayers()) do
+      if IsTargetablePlayer(v) then
+         table.insert(pList, string.format("%s (@%s)", v.DisplayName, v.Name))
+      end
+   end
+   if #pList == 0 then
+      table.insert(pList, "No valid targets")
+   end
+   if PlayerDropdown and PlayerDropdown.Refresh then
+      pcall(function() PlayerDropdown:Refresh(pList) end)
+   end
+   if not silent then
+      Log("Player list refreshed (" .. #pList .. " entries)", "info")
+   end
+end
+
+table.insert(globalConns, Players.PlayerAdded:Connect(function() RefreshPlayers(true) end))
+table.insert(globalConns, Players.PlayerRemoving:Connect(function(p)
+   if p.Name == _G.EliteTargetName then
+      _G.EliteTargetName = ""
+   end
+   task.defer(function() RefreshPlayers(true) end)
+end))
+
+_G.GetEliteTarget = function()
+   if not _G.EliteTargetEnabled or _G.EliteTargetName == "" then return nil end
+   local targetPlayer = Players:FindFirstChild(_G.EliteTargetName)
+   if targetPlayer and IsTargetablePlayer(targetPlayer) and targetPlayer.Character then
+      local hrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+      local hum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
+      if hrp and hum and hum.Health > 0 then
+         return hrp
+      end
+   end
+   return nil
+end
+
+-- [ 6. ACTIVE MODE LOOP & BLAST ]
+local ModeToggles = {} -- [modeName] = RayfieldToggle
+local QuickHudButtons = {}
+local QuickHudGui = nil
+
+local function UpdateQuickHudVisuals()
+   for modeName, btn in pairs(QuickHudButtons) do
+      local active = (_activeMode == modeName)
+      btn.BackgroundColor3 = active and Color3.fromRGB(50, 125, 220) or Color3.fromRGB(28, 31, 38)
+   end
+end
+
+local function StopActiveLoop(zeroVel)
+   if activeModeConn then
+      activeModeConn:Disconnect()
+      activeModeConn = nil
+   end
+   CleanupAllControlledParts(zeroVel)
+end
+
+local function StartModeLoop()
+   if activeModeConn then activeModeConn:Disconnect() end
+
+   local orbitAngle = 0
+   activeModeConn = RunService.Heartbeat:Connect(function(dt)
+      if not _activeMode then
+         StopActiveLoop(true)
+         return
+      end
+
+      if _expandSimRadius and type(sethiddenproperty) == "function" then
+         pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
+      end
+
+      local myChar = LP.Character
+      local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+      if not myHrp then return end
+
+      local parts = GetControlledParts(myHrp)
+      local targetHRP = _G.GetEliteTarget() or myHrp
+      if not (targetHRP and targetHRP.Parent) then return end
+
+      local nowTime = os.clock()
+      local mode = _activeMode
+
+      if mode == "Swarm" then
+         local targetPos = targetHRP.Position + Vector3.new(0, 2, 0)
+         for _, part in ipairs(parts) do
+            ForceMovePart(part, targetPos, nil)
+         end
+
+      elseif mode == "Orbit" then
+         orbitAngle += dt * _G.EliteOrbitSpeed * 1.2
+         local count = math.max(#parts, 1)
+         for i, part in ipairs(parts) do
+            local pAngle = orbitAngle + ((i - 1) * (math.pi * 2 / count))
+            local pos = targetHRP.Position + Vector3.new(
+               math.cos(pAngle) * _G.EliteOrbitRadius,
+               _G.EliteOrbitHeight,
+               math.sin(pAngle) * _G.EliteOrbitRadius
+            )
+            ForceMovePart(part, pos, nil)
+         end
+
+      elseif mode == "Vortex" then
+         for _, part in ipairs(parts) do
+            if not PartRegistry[part] then
+               PartRegistry[part] = NextAvailableSlot
+               NextAvailableSlot += 1
+            end
+            local slot = PartRegistry[part]
+            local cycle = (nowTime * 0.45 + (slot * 0.13)) % 1
+            local r = math.max(_G.EliteOrbitRadius, 6) * (1 - cycle * 0.85)
+            local ang = (nowTime * (_G.EliteOrbitSpeed * 1.5) * (1 + cycle * 1.8)) + slot
+            local yOff = (_G.EliteOrbitHeight + (1 - cycle) * 8)
+            local pos = targetHRP.Position + Vector3.new(math.cos(ang) * r, yOff, math.sin(ang) * r)
+            ForceMovePart(part, pos, nil, _G.ElitePartSpeed * 1.25)
+         end
+
+      elseif mode == "Meteor" then
+         for _, part in ipairs(parts) do
+            if not PartRegistry[part] then
+               PartRegistry[part] = NextAvailableSlot
+               NextAvailableSlot += 1
+            end
+            local slot = PartRegistry[part]
+            local cycle = (nowTime * math.max(_G.EliteOrbitSpeed * 0.15, 0.35) + (slot * 0.27)) % 1
+            local ox = math.cos(slot * 2.4) * 10
+            local oz = math.sin(slot * 2.4) * 10
+            if cycle < 0.62 then
+               local liftPos = targetHRP.Position + Vector3.new(ox, 42 + (slot % 5) * 4, oz)
+               ForceMovePart(part, liftPos, nil, _G.ElitePartSpeed)
+            else
+               local slamPos = targetHRP.Position + Vector3.new(ox * 0.2, -1.5, oz * 0.2)
+               ForceMovePart(part, slamPos, nil, math.max(_G.ElitePartSpeed * 2.2, 160), true)
+            end
+         end
+
+      elseif mode == "Shapes" then
+         local tCF = targetHRP.CFrame
+         local virtualCount = 100
+         local autoScale = 1
+         if targetHRP == myHrp then
+            local hum = myChar:FindFirstChildOfClass("Humanoid")
+            if hum then autoScale = math.clamp(hum.HipHeight / 2, 0.5, 5) end
+         end
+         local totalScale = autoScale * _G.EliteShapeScale
+         local masterOffset = CFrame.new(_G.EliteShapeX, _G.EliteShapeY, _G.EliteShapeZ)
+
+         for p in pairs(PartRegistry) do
+            if not p.Parent or p.Anchored then PartRegistry[p] = nil end
+         end
+
+         for _, part in ipairs(parts) do
+            if not PartRegistry[part] then
+               PartRegistry[part] = NextAvailableSlot
+               NextAvailableSlot = (NextAvailableSlot % virtualCount) + 1
+            end
+            local idx = PartRegistry[part]
+            local pos, rot = ComputeShapeTarget(idx, virtualCount, totalScale, tCF, masterOffset, part.Size.Magnitude, nowTime)
+            ForceMovePart(part, pos, rot)
+         end
+      end
+   end)
+end
+
+local function SetActiveMode(newMode)
+   if isSyncingToggles then return end
+   isSyncingToggles = true
+
+   _activeMode = newMode
+   _G.EliteSwarmEnabled = (newMode == "Swarm")
+   _G.EliteOrbitEnabled = (newMode == "Orbit")
+   _G.EliteVortexEnabled = (newMode == "Vortex")
+   _G.EliteMeteorEnabled = (newMode == "Meteor")
+   _G.EliteShapeEnabled = (newMode == "Shapes")
+
+   for mName, toggleObj in pairs(ModeToggles) do
+      if toggleObj and toggleObj.Set then
+         pcall(toggleObj.Set, toggleObj, mName == newMode)
+      end
+   end
+   UpdateQuickHudVisuals()
+
+   if newMode then
+      table.clear(PartRegistry)
+      NextAvailableSlot = 1
+      StartModeLoop()
+      Log("Part Mode Active: " .. newMode, "success")
+   else
+      StopActiveLoop(true)
+      Log("Part Control Stopped & Parts Restored", "info")
+   end
+
+   isSyncingToggles = false
+end
+
+local function BlastControlledParts()
+   local launchedParts = {}
+   for part in pairs(PartConstraints) do
+      if part and part.Parent and not part.Anchored then
+         table.insert(launchedParts, part)
+      end
+   end
+
+   if #launchedParts == 0 then
+      local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+      if myHrp then
+         launchedParts = GetControlledParts(myHrp)
+      end
+   end
+
+   if #launchedParts == 0 then
+      Log("No controlled parts in range to blast", "warn")
+      return
+   end
+
+   local victimHrp = _G.GetEliteTarget()
+   local cam = workspace.CurrentCamera
+   local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+   local aimDir = (cam and cam.CFrame.LookVector) or (myHrp and myHrp.CFrame.LookVector) or Vector3.new(0, 0, -1)
+
+   SetActiveMode(nil)
+
+   for _, part in ipairs(launchedParts) do
+      ReleaseSinglePart(part, false)
+      local dir
+      if victimHrp then
+         local d = (victimHrp.Position + Vector3.new(0, 1.5, 0)) - part.Position
+         dir = (d.Magnitude > 0.1) and d.Unit or aimDir
+      else
+         dir = aimDir
+      end
+      part.AssemblyLinearVelocity = dir * _G.EliteBlastPower
+   end
+   Log(string.format("Blasted %d parts (%d SPS)!", #launchedParts, _G.EliteBlastPower), "success")
+end
+
+-- PC Keybind [F] for Blast
+table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
+   if gpe or UIS:GetFocusedTextBox() then return end
+   if input.KeyCode == Enum.KeyCode.F and _activeMode ~= nil then
+      BlastControlledParts()
+   end
+end))
+
+-- [ 7. QUICK-ACTION FLOATING HUD (PC + MOBILE FRIENDLY) ]
+local function DestroyQuickHud()
+   if QuickHudGui then
+      QuickHudGui:Destroy()
+      QuickHudGui = nil
+   end
+   table.clear(QuickHudButtons)
+end
+
+local function BuildQuickHud()
+   DestroyQuickHud()
+   local sg = Instance.new("ScreenGui")
+   sg.Name = "ElitePartQuickHUD"
+   sg.ResetOnSpawn = false
+   sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+   pcall(function() sg.Parent = GetGuiParent() end)
+   if not sg.Parent then sg.Parent = LP:WaitForChild("PlayerGui") end
+   QuickHudGui = sg
+
+   local bar = Instance.new("Frame")
+   bar.Size = UDim2.fromOffset(396, 36)
+   bar.Position = UDim2.new(0.5, 0, 0, 52)
+   bar.AnchorPoint = Vector2.new(0.5, 0)
+   bar.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+   bar.BackgroundTransparency = 0.15
+   bar.Parent = sg
+   Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 10)
+   local st = Instance.new("UIStroke", bar)
+   st.Color = Color3.fromRGB(90, 150, 255)
+   st.Transparency = 0.4
+   st.Thickness = 1
+
+   local layout = Instance.new("UIListLayout", bar)
+   layout.FillDirection = Enum.FillDirection.Horizontal
+   layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+   layout.VerticalAlignment = Enum.VerticalAlignment.Center
+   layout.Padding = UDim.new(0, 4)
+
+   -- Drag Grip (works on PC mouse & Mobile touch)
+   local grip = Instance.new("TextLabel")
+   grip.Size = UDim2.fromOffset(18, 28)
+   grip.BackgroundTransparency = 1
+   grip.Text = "⋮"
+   grip.TextColor3 = Color3.fromRGB(170, 180, 200)
+   grip.Font = Enum.Font.GothamBold
+   grip.TextSize = 15
+   grip.Active = true
+   grip.Parent = bar
+
+   local dragging, dragStart, startPos = false, nil, nil
+   grip.InputBegan:Connect(function(input)
+      if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+         dragging = true
+         dragStart = input.Position
+         startPos = bar.Position
+      end
+   end)
+   table.insert(globalConns, UIS.InputChanged:Connect(function(input)
+      if dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+         local d = input.Position - dragStart
+         bar.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+      end
+   end))
+   table.insert(globalConns, UIS.InputEnded:Connect(function(input)
+      if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+         dragging = false
+      end
+   end))
+
+   local function makeBtn(label, w, col, onClick)
+      local b = Instance.new("TextButton")
+      b.Size = UDim2.fromOffset(w, 26)
+      b.BackgroundColor3 = col or Color3.fromRGB(28, 31, 38)
+      b.Text = label
+      b.TextColor3 = Color3.new(1, 1, 1)
+      b.Font = Enum.Font.GothamBold
+      b.TextSize = 10
+      b.Parent = bar
+      Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+      b.MouseButton1Click:Connect(onClick)
+      return b
+   end
+
+   for _, item in ipairs({
+      { "SWARM",  "Swarm",  48 },
+      { "ORBIT",  "Orbit",  46 },
+      { "VORTEX", "Vortex", 50 },
+      { "METEOR", "Meteor", 52 },
+      { "SHAPE",  "Shapes", 48 },
+   }) do
+      QuickHudButtons[item[2]] = makeBtn(item[1], item[3], nil, function()
+         SetActiveMode((_activeMode == item[2]) and nil or item[2])
+      end)
+   end
+
+   makeBtn("BLAST", 48, Color3.fromRGB(195, 55, 55), BlastControlledParts)
+   makeBtn("STOP",  42, Color3.fromRGB(65, 68, 76), function() SetActiveMode(nil) end)
+   UpdateQuickHudVisuals()
+end
+
+-- [ 8. UI CONSTRUCTION ]
+Tab:CreateSection("KillBrick Manipulate")
+
 Tab:CreateToggle({
-    Name = "Elite Shapes Toggle",
-    CurrentValue = false,
-    Callback = function(Value)
-        _G.EliteShapeEnabled = Value
-        if Value then
-            _G.EliteSwarmEnabled = false
-            _G.EliteOrbitEnabled = false
-            _G.EliteLog("Beast Shapes: Registry Active", "Info")
-            
-            task.spawn(function()
-                while _G.EliteShapeEnabled do
-                    local parts, myHrp = GetParts()
-                    local targetHRP = _G.GetEliteTarget() or myHrp
-                    
-                    if targetHRP and targetHRP.Parent then
-                        local tCF = targetHRP.CFrame
-                        -- Use a fixed count so the shape size never "jitters"
-                        local virtualCount = 100 
-                        
-                        -- 1. Auto-Scale for Character
-                        local autoScale = 1
-                        if not _G.EliteTargetEnabled then
-                            local hum = myHrp.Parent:FindFirstChild("Humanoid")
-                            if hum then autoScale = math.clamp(hum.HipHeight / 2, 0.5, 5) end
-                        end
-                        local totalScale = autoScale * _G.EliteShapeScale
-                        local masterOffset = CFrame.new(_G.EliteShapeX, _G.EliteShapeY, _G.EliteShapeZ)
-
-                        -- 2. Cleanup Registry (Remove lost/anchored parts)
-                        for part, _ in pairs(PartRegistry) do
-                            if not part.Parent or part.Anchored then
-                                PartRegistry[part] = nil
-                            end
-                        end
-
-                        for _, part in ipairs(parts) do
-                            -- 3. ASSIGN PERMANENT SLOT (Prevents Shuffling)
-                            if not PartRegistry[part] then
-                                PartRegistry[part] = NextAvailableSlot
-                                NextAvailableSlot = (NextAvailableSlot % virtualCount) + 1
-                            end
-                            
-                            local i = PartRegistry[part] -- The Static Index
-                            local finalTarget = tCF.Position
-                            local pSize = part.Size.Magnitude
-                            local spacing = math.clamp(pSize * 0.4, 1.5, 10)
-
-                            -- 4. BEAST MATH (Uses 'i' and 'virtualCount' for stability)
-                            if _G.EliteCurrentShape == "Halo" then
-                                -- ELITE EUCLIDEAN HALO (Toroidal Aura Edition)
-                                -- 1. EUCLIDEAN GEOMETRY: The Perfect Continuous Loop
-                                local rotationSpeed = 2 -- Rad/s for a weightless drift
-                                local angle = (i * (math.pi * 2 / virtualCount)) + (tick() * rotationSpeed)
-                                
-                                -- 2. SPATIAL ORIENTATION: Weightless Planar Ring
-                                -- We add a slight weightless "tilt" (precession) based on time
-                                local tiltX = math.sin(tick() * 0.5) * 0.15
-                                local tiltZ = math.cos(tick() * 0.5) * 0.15
-                                local tiltCFrame = CFrame.Angles(tiltX, 0, tiltZ)
-
-                                -- 3. LUMINANCE & EDGE DEFINITION: The Toroidal Aura
-                                -- To simulate "light bleeding," we vary the radius and height 
-                                -- of parts based on their ID to create a "donut" thickness.
-                                local auraVariation = math.sin(i * 1.5) * 0.6 -- The "Glow" width
-                                local auraVertical = math.cos(i * 1.5) * 0.4 -- The "Glow" thickness
-                                
-                                -- Base Radius + Auto-Sizer + User Scaling
-                                local baseRadius = (4 + (spacing * 0.3)) * totalScale
-                                local finalRadius = baseRadius + (auraVariation * totalScale)
-
-                                -- Euclidean Position Calculation
-                                local ringPos = Vector3.new(
-                                    math.cos(angle) * finalRadius,
-                                    5 + (auraVertical * totalScale), -- Hovering offset above head
-                                    math.sin(angle) * finalRadius
-                                )
-
-                                -- Final Assembly with Weightless Tilt and Master Offsets
-                                finalTarget = (tCF * masterOffset * tiltCFrame * CFrame.new(ringPos)).Position
-                                
-                            elseif _G.EliteCurrentShape == "Wings" then
-                                -- V9 "SKELETAL ARCHITECTURE" ANGEL WINGS (🪽)
-                                local side = (i % 2 == 0) and 1 or -1
-                                local wingIndex = math.floor(i / 2)
-                                local halfCount = virtualCount / 2
-                                local progress = wingIndex / halfCount -- 0 (Spine) to 1 (Tip)
-
-                                -- 1. THE SKELETON (Lazy-Z / S-Curve Frame)
-                                -- Wrist Peak: The highest point of the wing
-                                local wristX = 4 * totalScale
-                                local wristY = 6 * totalScale
-                                local tipX = 12 * totalScale
-                                
-                                local baseX, baseY
-                                if progress < 0.4 then
-                                    -- Spine to Wrist (The sharp muscular "up-slope")
-                                    local p = progress / 0.4
-                                    baseX = side * (1.5 + (wristX * p))
-                                    baseY = math.sin(p * (math.pi/2)) * wristY
-                                else
-                                    -- Wrist to Outer Tip (The sweeping "down-slope")
-                                    local p = (progress - 0.4) / 0.6
-                                    baseX = side * (1.5 + wristX + ((tipX - wristX) * p))
-                                    baseY = wristY - (math.sin(p * (math.pi/2)) * (wristY * 1.5))
-                                end
-
-                                -- 2. TIERED PERIMETER (Feather Zones)
-                                -- We split parts into 3 layers based on their ID
-                                local tier = i % 3 
-                                local flap = math.sin(tick() * 4) * (progress * 5) * totalScale
-                                
-                                local xOffset, yOffset, zOffset = 0, 0, 0
-
-                                if tier == 0 then 
-                                    -- THE COVERTS (Short, Rounded, Dense top layer)
-                                    xOffset = 0
-                                    yOffset = 1 * totalScale
-                                    zOffset = 0.5 * totalScale
-                                elseif tier == 1 then 
-                                    -- THE SECONDARIES (Broad middle fan)
-                                    xOffset = side * -1 * totalScale
-                                    yOffset = -1.5 * totalScale
-                                    zOffset = 1 * totalScale
-                                else 
-                                    -- THE PRIMARIES (Long, Fringed, Tapered bottom/edges)
-                                    -- These create the "fingered" silhouette
-                                    xOffset = side * -0.5 * totalScale
-                                    yOffset = -4 * totalScale -- Longer downward reach
-                                    zOffset = 1.5 * totalScale
-                                end
-
-                                -- Final Assembly with Flap Animation
-                                finalTarget = (tCF * masterOffset * CFrame.new(
-                                    baseX + xOffset,
-                                    baseY + yOffset + 2, -- Raised to shoulder height
-                                    1.5 + (side * flap) + zOffset
-                                )).Position
-                                
-                            elseif _G.EliteCurrentShape == "Shield" then
-                                -- ELITE HEATER SHIELD (🛡️)
-                                -- Logic: 10x10 Grid mapped to a Tapered Silhouette
-                                local sideCount = math.sqrt(virtualCount) -- 10
-                                local r = i % sideCount
-                                local c = math.floor(i / sideCount)
-
-                                -- Normalize coordinates to -0.5 to 0.5
-                                local nx = (r / (sideCount - 1)) - 0.5
-                                local ny = (c / (sideCount - 1)) - 0.5 
-
-                                -- Dimensions based on Auto-Sizer and Sliders
-                                local width = 7 * spacing * totalScale
-                                local height = 9 * spacing * totalScale
-
-                                local x = nx * width
-                                local y = ny * height
-
-                                -- 1. THE FLANKS (Convex Tapering Logic)
-                                -- ny ranges from -0.5 (bottom point) to 0.5 (top edge)
-                                if ny < 0.1 then -- Start the taper from just above the middle
-                                    -- Calculate how far we are from the bottom (0 to 1)
-                                    local taperProgress = math.clamp((ny + 0.5) / 0.6, 0, 1)
-                                    -- Power of 0.6 creates the "Sweeping Convex" curve instead of a straight V
-                                    x = x * math.pow(taperProgress, 0.6)
-                                end
-
-                                -- 2. THE CHIEF (Arched Top Edge)
-                                -- Adds a slight bow to the top parts
-                                if ny > 0.4 then
-                                    local bow = math.cos(nx * math.pi) * (1 * totalScale)
-                                    y = y + bow
-                                end
-
-                                -- 3. BEAST 3D CURVE
-                                -- Makes the shield wrap around the player/victim slightly
-                                local zCurve = math.cos(nx * math.pi) * (1.5 * totalScale)
-
-                                -- Final coordinate assembly
-                                finalTarget = (tCF * masterOffset * CFrame.new(
-                                    x, 
-                                    y + 1, -- Center it slightly higher on the torso
-                                    -5 - zCurve -- Push it forward and apply the 3D wrap
-                                )).Position
-                                
-                            elseif _G.EliteCurrentShape == "Cross" then
-                                local vLimit = math.floor(virtualCount * 0.7)
-                                local xD = (i % 2 == 0 and 1 or -1) * (pSize * 0.15)
-                                if i <= vLimit then
-                                    local p = (((i/vLimit) * 12) - 4) * totalScale
-                                    finalTarget = (tCF * masterOffset * CFrame.new(xD, p, 3 * totalScale)).Position
-                                else
-                                    local barIndex = i - vLimit
-                                    local p = (((barIndex/(virtualCount-vLimit)) * 8) - 4) * totalScale
-                                    finalTarget = (tCF * masterOffset * CFrame.new(p, 5 * totalScale, 3 * totalScale)).Position
-                                end
-                            end
-                            ForceMovePart(part, finalTarget)
-                        end
-                    end
-                    RunService.Heartbeat:Wait()
-                end
-                CleanupParts()
-                PartRegistry = {} -- Reset on toggle off
-                NextAvailableSlot = 1
-            end)
-        else
-            CleanupParts()
-            PartRegistry = {}
-            NextAvailableSlot = 1
-        end
-    end,
+   Name = "Elite Kill-Brick Immunity",
+   CurrentValue = false,
+   Flag = "P_KillBrick",
+   Callback = function(Value)
+      _killBrickEnabled = Value
+      _G.KillBrickEnabled = Value
+      if Value then
+         EnableKillBrickImmunity()
+         Log("Kill-Brick Immunity Active (Full-body + Safe Tags)", "success")
+      else
+         DisableKillBrickImmunity()
+         Log("Kill-Brick Immunity Disabled", "info")
+      end
+   end,
 })
--- Section: Customize Shapes
+
+Tab:CreateInput({
+   Name = "Custom Safe Tags (comma-separated)",
+   PlaceholderText = "e.g. coin, orb, button, portal",
+   RemoveTextAfterFocusLost = false,
+   Callback = function(Text)
+      table.clear(CustomSafeTags)
+      for word in string.gmatch(Text or "", "[^,]+") do
+         local trimmed = string.lower((word:match("^%s*(.-)%s*$") or ""))
+         if trimmed ~= "" then
+            table.insert(CustomSafeTags, trimmed)
+         end
+      end
+      Log("Updated " .. #CustomSafeTags .. " custom safe tags", "info")
+   end,
+})
+
+Tab:CreateSection("Part Manipulate & Chaos")
+
+Tab:CreateToggle({
+   Name = "Quick-Action Floating Bar (PC + Mobile)",
+   CurrentValue = false,
+   Flag = "P_QuickHUD",
+   Callback = function(V)
+      _quickHudEnabled = V
+      if V then BuildQuickHud() else DestroyQuickHud() end
+   end,
+})
+
+ModeToggles.Swarm = Tab:CreateToggle({
+   Name = "Elite Prop Swarm",
+   CurrentValue = false,
+   Flag = "P_Swarm",
+   Callback = function(Value)
+      if isSyncingToggles then return end
+      SetActiveMode(Value and "Swarm" or nil)
+   end,
+})
+
+ModeToggles.Orbit = Tab:CreateToggle({
+   Name = "Elite Part Orbit",
+   CurrentValue = false,
+   Flag = "P_Orbit",
+   Callback = function(Value)
+      if isSyncingToggles then return end
+      SetActiveMode(Value and "Orbit" or nil)
+   end,
+})
+
+ModeToggles.Vortex = Tab:CreateToggle({
+   Name = "Vortex / Black Hole",
+   CurrentValue = false,
+   Flag = "P_Vortex",
+   Callback = function(Value)
+      if isSyncingToggles then return end
+      SetActiveMode(Value and "Vortex" or nil)
+   end,
+})
+
+ModeToggles.Meteor = Tab:CreateToggle({
+   Name = "Meteor Rain",
+   CurrentValue = false,
+   Flag = "P_Meteor",
+   Callback = function(Value)
+      if isSyncingToggles then return end
+      SetActiveMode(Value and "Meteor" or nil)
+   end,
+})
+
+Tab:CreateButton({
+   Name = "Blast Controlled Parts (Key: F)",
+   Callback = BlastControlledParts,
+})
+
+Tab:CreateSection("Customize Control & Ownership")
+
+Tab:CreateToggle({
+   Name = "Expand Network SimulationRadius",
+   CurrentValue = true,
+   Flag = "P_SimRad",
+   Callback = function(V) _expandSimRadius = V end,
+})
+
+Tab:CreateToggle({
+   Name = "Only Network-Owned Parts (Anti-Lag)",
+   CurrentValue = false,
+   Flag = "P_OwnedOnly",
+   Callback = function(V) _onlyOwnedParts = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Part Control Range",
+   Range = {50, 2000},
+   Increment = 50,
+   Suffix = "Studs",
+   CurrentValue = 150,
+   Flag = "P_Range",
+   Callback = function(V) _G.ElitePartRange = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Part Move Force (Speed)",
+   Range = {15, 250},
+   Increment = 5,
+   Suffix = "Power",
+   CurrentValue = 65,
+   Flag = "P_Speed",
+   Callback = function(V) _G.ElitePartSpeed = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Blast Launch Power",
+   Range = {50, 450},
+   Increment = 10,
+   Suffix = "SPS",
+   CurrentValue = 220,
+   Flag = "P_BlastPow",
+   Callback = function(V) _G.EliteBlastPower = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Orbit / Vortex Radius",
+   Range = {5, 150},
+   Increment = 5,
+   Suffix = "Studs",
+   CurrentValue = 20,
+   Flag = "P_OrbRad",
+   Callback = function(V) _G.EliteOrbitRadius = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Orbit / Vortex Height",
+   Range = {-20, 100},
+   Increment = 1,
+   Suffix = "Studs",
+   CurrentValue = 5,
+   Flag = "P_OrbH",
+   Callback = function(V) _G.EliteOrbitHeight = V end,
+})
+
+Tab:CreateSlider({
+   Name = "Orbit / Vortex Speed",
+   Range = {1, 50},
+   Increment = 1,
+   Suffix = "x",
+   CurrentValue = 4,
+   Flag = "P_OrbSpd",
+   Callback = function(V) _G.EliteOrbitSpeed = V end,
+})
+
+Tab:CreateSection("Elite Shapes")
+
+Tab:CreateDropdown({
+   Name = "Select Elite Shape",
+   Options = { "Halo", "Wings", "Shield", "Cross", "Sphere", "Tornado", "Crown", "DNA Helix" },
+   CurrentOption = { "Halo" },
+   MultipleOptions = false,
+   Flag = "P_ShapePick",
+   Callback = function(Option)
+      local picked = (type(Option) == "table" and Option[1]) or Option
+      _G.EliteCurrentShape = picked
+      Log("Shape Set: " .. tostring(picked), "info")
+   end,
+})
+
+ModeToggles.Shapes = Tab:CreateToggle({
+   Name = "Elite Shapes Toggle",
+   CurrentValue = false,
+   Flag = "P_Shapes",
+   Callback = function(Value)
+      if isSyncingToggles then return end
+      SetActiveMode(Value and "Shapes" or nil)
+   end,
+})
+
+Tab:CreateToggle({
+   Name = "Align Part Rotation to Shape",
+   CurrentValue = true,
+   Flag = "P_ShapeAlign",
+   Callback = function(V) _G.EliteShapeAlign = V end,
+})
+
 Tab:CreateSection("Customize Shapes")
 
--- 1. Shape Scale
 local ScaleSlider = Tab:CreateSlider({
-    Name = "Shape Scale (Size)",
-    Range = {0.1, 5},
-    Increment = 0.1,
-    Suffix = "x",
-    CurrentValue = 1,
-    Callback = function(Value)
-        _G.EliteShapeScale = Value
-    end,
+   Name = "Shape Scale (Size)",
+   Range = {0.1, 5},
+   Increment = 0.1,
+   Suffix = "x",
+   CurrentValue = 1,
+   Flag = "P_ShScale",
+   Callback = function(V) _G.EliteShapeScale = V end,
 })
 
-Tab:CreateButton({
-    Name = "Reset Scale to Default",
-    Callback = function()
-        ScaleSlider:Set(1)
-        _G.EliteLog("Scale Reset", "Info")
-    end,
+local SpinSlider = Tab:CreateSlider({
+   Name = "Shape Spin Speed",
+   Range = {0, 10},
+   Increment = 0.5,
+   Suffix = "rad/s",
+   CurrentValue = 2,
+   Flag = "P_ShSpin",
+   Callback = function(V) _G.EliteShapeSpin = V end,
 })
 
--- 2. Offset X
+local PulseSlider = Tab:CreateSlider({
+   Name = "Shape Pulse / Breathe",
+   Range = {0, 2},
+   Increment = 0.1,
+   Suffix = "x",
+   CurrentValue = 0,
+   Flag = "P_ShPulse",
+   Callback = function(V) _G.EliteShapePulse = V end,
+})
+
 local XSlider = Tab:CreateSlider({
-    Name = "Shape Offset X (Left/Right)",
-    Range = {-50, 50},
-    Increment = 1,
-    Suffix = "Studs",
-    CurrentValue = 0,
-    Callback = function(Value)
-        _G.EliteShapeX = Value
-    end,
+   Name = "Shape Offset X (Left/Right)",
+   Range = {-50, 50},
+   Increment = 1,
+   Suffix = "Studs",
+   CurrentValue = 0,
+   Flag = "P_ShX",
+   Callback = function(V) _G.EliteShapeX = V end,
 })
 
-Tab:CreateButton({
-    Name = "Reset X Offset",
-    Callback = function()
-        XSlider:Set(0)
-    end,
-})
-
--- 3. Offset Y
 local YSlider = Tab:CreateSlider({
-    Name = "Shape Offset Y (Up/Down)",
-    Range = {-50, 50},
-    Increment = 1,
-    Suffix = "Studs",
-    CurrentValue = 0,
-    Callback = function(Value)
-        _G.EliteShapeY = Value
-    end,
+   Name = "Shape Offset Y (Up/Down)",
+   Range = {-50, 50},
+   Increment = 1,
+   Suffix = "Studs",
+   CurrentValue = 0,
+   Flag = "P_ShY",
+   Callback = function(V) _G.EliteShapeY = V end,
 })
 
-Tab:CreateButton({
-    Name = "Reset Y Offset",
-    Callback = function()
-        YSlider:Set(0)
-    end,
-})
-
--- 4. Offset Z
 local ZSlider = Tab:CreateSlider({
-    Name = "Shape Offset Z (Forward/Back)",
-    Range = {-50, 50},
-    Increment = 1,
-    Suffix = "Studs",
-    CurrentValue = 0,
-    Callback = function(Value)
-        _G.EliteShapeZ = Value
-    end,
+   Name = "Shape Offset Z (Forward/Back)",
+   Range = {-50, 50},
+   Increment = 1,
+   Suffix = "Studs",
+   CurrentValue = 0,
+   Flag = "P_ShZ",
+   Callback = function(V) _G.EliteShapeZ = V end,
 })
 
 Tab:CreateButton({
-    Name = "Reset Z Offset",
-    Callback = function()
-        ZSlider:Set(0)
-    end,
+   Name = "RESET ALL CUSTOMIZATIONS",
+   Callback = function()
+      _G.EliteShapeScale = 1
+      _G.EliteShapeSpin = 2
+      _G.EliteShapePulse = 0
+      _G.EliteShapeX = 0
+      _G.EliteShapeY = 0
+      _G.EliteShapeZ = 0
+      ScaleSlider:Set(1)
+      SpinSlider:Set(2)
+      PulseSlider:Set(0)
+      XSlider:Set(0)
+      YSlider:Set(0)
+      ZSlider:Set(0)
+      Log("All Shape Settings Defaulted", "info")
+   end,
 })
 
--- Master Reset Button
-Tab:CreateButton({
-    Name = "RESET ALL CUSTOMIZATIONS",
-    Callback = function()
-        ScaleSlider:Set(1)
-        XSlider:Set(0)
-        YSlider:Set(0)
-        ZSlider:Set(0)
-        _G.EliteLog("All Shape Settings Defaulted", "Info")
-    end,
-})
--- Section: Elite Assassination
 Tab:CreateSection("Elite Assassination")
 
-_G.EliteTargetEnabled = false
-_G.EliteTargetName = "" -- This will store the actual Username for physics logic
-
-local PlayerDropdown = Tab:CreateDropdown({
-    Name = "Select Victim",
-    Options = {"Click Refresh..."},
-    CurrentOption = {""},
-    MultipleOptions = false,
-    Flag = "VictimDropdown",
-    Callback = function(Option)
-        -- Option[1] will look like "DisplayName (@Username)"
-        -- We extract the part inside the @ parentheses
-        local chosen = Option[1]
-        local username = chosen:match("@(%w+)")
-        if username then
-            _G.EliteTargetName = username
-            _G.EliteLog("Victim Set To: " .. username, "Info")
-        end
-    end,
+PlayerDropdown = Tab:CreateDropdown({
+   Name = "Select Victim",
+   Options = { "Loading..." },
+   CurrentOption = {},
+   MultipleOptions = false,
+   Flag = "VictimDropdown",
+   Callback = function(Option)
+      local chosen = (type(Option) == "table" and Option[1]) or Option
+      if type(chosen) ~= "string" then return end
+      local username = chosen:match("@([%w_]+)")
+      if username then
+         _G.EliteTargetName = username
+         Log("Victim Set To: " .. username, "info")
+      end
+   end,
 })
 
--- Optimized Refresh Function
-local function RefreshPlayers()
-    local pList = {}
-    local Players = game:GetService("Players"):GetPlayers()
-    
-    for _, v in ipairs(Players) do
-        if v ~= LP then
-            -- Format: "Display Name (@Username)"
-            local entry = v.DisplayName .. " (@" .. v.Name .. ")"
-            table.insert(pList, entry)
-        end
-    end
-    
-    -- Rayfield Refresh Logic
-    PlayerDropdown:Refresh(pList, true) 
-    _G.EliteLog("Player List Refreshed", "Info")
-end
-
 Tab:CreateButton({
-    Name = "Refresh Player List",
-    Callback = function()
-        RefreshPlayers()
-    end,
+   Name = "Refresh Player List",
+   Callback = function()
+      RefreshPlayers(false)
+   end,
 })
 
 Tab:CreateToggle({
-    Name = "Target: ENABLED",
-    CurrentValue = false,
-    Callback = function(Value)
-        _G.EliteTargetEnabled = Value
-        if Value then
-            if _G.EliteTargetName == "" then
-                _G.EliteLog("Please select a victim from the list!", "Error")
-            else
-                _G.EliteLog("Locking on: " .. _G.EliteTargetName, "Info")
-            end
-        else
-            _G.EliteLog("Targeting Disabled", "Info")
-        end
-    end,
+   Name = "Skip Friends",
+   CurrentValue = false,
+   Flag = "P_SkipFriends",
+   Callback = function(V)
+      _skipFriends = V
+      RefreshPlayers(true)
+   end,
 })
 
--- Logic to find the target's RootPart (Used by Swarm/Orbit)
-_G.GetEliteTarget = function()
-    if not _G.EliteTargetEnabled or _G.EliteTargetName == "" then return nil end
-    local targetPlayer = game:GetService("Players"):FindFirstChild(_G.EliteTargetName)
-    if targetPlayer and targetPlayer.Character then
-        local hrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local hum = targetPlayer.Character:FindFirstChild("Humanoid")
-        -- Only target if they are alive
-        if hrp and hum and hum.Health > 0 then
-            return hrp
-        end
-    end
-    return nil
-end
+Tab:CreateToggle({
+   Name = "Skip Same Team",
+   CurrentValue = false,
+   Flag = "P_SkipTeam",
+   Callback = function(V)
+      _skipTeam = V
+      RefreshPlayers(true)
+   end,
+})
 
--- Force an initial refresh after a tiny delay to ensure UI is ready
-task.delay(1, function()
-    RefreshPlayers()
+Tab:CreateToggle({
+   Name = "Target: ENABLED",
+   CurrentValue = false,
+   Flag = "P_TargetOn",
+   Callback = function(Value)
+      _G.EliteTargetEnabled = Value
+      if Value then
+         if _G.EliteTargetName == "" then
+            Log("Please select a victim from the list!", "error")
+         else
+            Log("Locking on: " .. _G.EliteTargetName, "success")
+         end
+      else
+         Log("Targeting Disabled", "info")
+      end
+   end,
+})
+
+task.delay(0.8, function()
+   RefreshPlayers(true)
 end)
+
+-- [ 9. CLEANUP ON RELOAD ]
+_G._ElitePartCleanup = function()
+   _killBrickEnabled = false
+   _G.KillBrickEnabled = false
+   _quickHudEnabled = false
+
+   DisableKillBrickImmunity()
+   SetActiveMode(nil)
+   DestroyQuickHud()
+
+   for _, conn in ipairs(globalConns) do
+      if conn then conn:Disconnect() end
+   end
+   table.clear(globalConns)
+end
