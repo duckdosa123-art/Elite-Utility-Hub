@@ -88,7 +88,7 @@ _G.EliteLog = function(msg, logType)
 	end
 end
 
--- 4. SMART PARALLEL FETCH + DETERMINISTIC INJECTION ENGINE
+-- 4. SEQUENTIAL SAFE INJECTION ENGINE
 local REPO_URL = "https://raw.githubusercontent.com/duckdosa123-art/Elite-Utility-Hub/main/Modules/"
 
 local ModuleMappings = {
@@ -113,50 +113,57 @@ local function IsValidSource(body)
 	return true
 end
 
-local function FetchModuleSource(fileName)
-	local url = REPO_URL .. fileName
-	for attempt = 1, 2 do
-		local ok, res = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if ok and IsValidSource(res) then
-			-- Strip UTF-8 BOM if present so header concatenation never fails syntax check
-			res = res:gsub("^\239\187\191", "")
-			return true, res
-		end
-		if attempt == 1 then
-			task.wait(0.2)
-		end
-	end
-	return false, nil
-end
+local failedModules = {}
 
-local function ExecuteModule(fileName, source, onDone)
+local function LoadModule(fileName)
+	local ok, result = pcall(function()
+		return game:HttpGet(REPO_URL .. fileName)
+	end)
+
+	if not ok or not IsValidSource(result) then
+		local reason = ok and "404 / Empty response" or tostring(result)
+		local errMsg = "GitHub File Missing or Unreachable: " .. fileName .. " (" .. reason .. ")"
+		warn("Elite-Hub: " .. errMsg)
+		_G.EliteLog(errMsg, "error")
+		table.insert(failedModules, fileName .. ": HTTP")
+		return false, true
+	end
+
+	-- Strip UTF-8 BOM if present
+	result = result:gsub("^\239\187\191", "")
+
 	local tabVar = ModuleMappings[fileName] or "_G.MainTab"
-	-- Single-line header keeps module error line numbers off by at most 1
 	local header = string.format(
 		"local Tab=%s;local LP=_G.LP;local ActiveTools=_G.ActiveTools;local TeleportService=_G.TeleportService;local RunService=_G.RunService;local HttpService=_G.HttpService;local Rayfield=_G.Rayfield;\n",
 		tabVar
 	)
 
-	local func, syntaxErr = loadstring(header .. source, "@" .. fileName)
+	local func, syntaxErr = loadstring(header .. result)
 	if not func then
 		local errMsg = "Syntax Error in " .. fileName .. " | " .. tostring(syntaxErr)
 		warn("Elite-Hub: " .. errMsg)
 		_G.EliteLog(errMsg, "error")
-		onDone(false)
-		return
+		table.insert(failedModules, fileName .. ": Syntax")
+		return false, true
 	end
 
+	local finished = false
+	local succeeded = true
 	task.spawn(function()
-		local ok, runErr = xpcall(func, debug.traceback)
-		if not ok then
+		local runOk, runErr = pcall(func)
+		finished = true
+		if not runOk then
+			succeeded = false
 			local errMsg = "Execution Error in " .. fileName .. " | " .. tostring(runErr)
 			warn("Elite-Hub: " .. errMsg)
 			_G.EliteLog(errMsg, "error")
+			table.insert(failedModules, fileName .. ": Runtime")
 		end
-		onDone(ok)
 	end)
+
+	-- Brief yield for UI stability (and catch immediate runtime errors)
+	task.wait(0.15)
+	return succeeded, finished
 end
 
 -- Expose hub-wide cleanup for reloads
@@ -164,13 +171,16 @@ _G._EliteHubCleanup = function()
 	if type(_G._ElitePartCleanup) == "function" then
 		pcall(_G._ElitePartCleanup)
 	end
+	if type(_G._EliteTrollCleanup) == "function" then
+		pcall(_G._EliteTrollCleanup)
+	end
 	local oldRf = rawget(_G, "Rayfield")
 	if type(oldRf) == "table" and type(oldRf.Destroy) == "function" then
 		pcall(oldRf.Destroy, oldRf)
 	end
 end
 
--- 5. RUN LOADER (Parallel Fetch -> Ordered UI Injection -> Restore Saved Config)
+-- 5. RUN LOADER
 task.spawn(function()
 	local startClock = os.clock()
 	local modules = {
@@ -185,61 +195,31 @@ task.spawn(function()
 		"AdminCmd.lua",
 	}
 
-	local fetched = {}
-	local remainingFetch = #modules
-
-	for _, moduleName in ipairs(modules) do
-		task.spawn(function()
-			local ok, src = FetchModuleSource(moduleName)
-			fetched[moduleName] = ok and src or false
-			remainingFetch -= 1
-		end)
-	end
-
-	-- Wait for parallel downloads (capped at 8s)
-	local fetchDeadline = os.clock() + 8
-	while remainingFetch > 0 and os.clock() < fetchDeadline do
-		task.wait(0.05)
-	end
-
 	local loadedCount = 0
-	local totalCount = #modules
-	local pendingExec = 0
-
 	for _, moduleName in ipairs(modules) do
-		local src = fetched[moduleName]
-		if type(src) == "string" then
-			pendingExec += 1
-			ExecuteModule(moduleName, src, function(success)
-				if success then
-					loadedCount += 1
-				end
-				pendingExec -= 1
-			end)
-			-- Brief frame yield keeps Rayfield UI responsive during tab population
-			task.wait(0.05)
-		else
-			local errMsg = "GitHub File Missing or Unreachable: " .. moduleName
-			warn("Elite-Hub: " .. errMsg)
-			_G.EliteLog(errMsg, "error")
+		local ok = LoadModule(moduleName)
+		if ok then
+			loadedCount += 1
 		end
 	end
 
-	-- Wait briefly for module init threads to finish creating flags before loading config
-	local execDeadline = os.clock() + 2.5
-	while pendingExec > 0 and os.clock() < execDeadline do
-		task.wait(0.05)
-	end
-
+	-- Let modules settle briefly before restoring saved Rayfield flags
+	task.wait(0.25)
 	if type(Rayfield.LoadConfiguration) == "function" then
 		pcall(Rayfield.LoadConfiguration, Rayfield)
 	end
 
 	local elapsed = os.clock() - startClock
-	local summary = string.format("Elite-Utility-Hub Loaded (%d/%d modules in %.2fs)", loadedCount, totalCount, elapsed)
-	_G.EliteLog(summary, loadedCount == totalCount and "success" or "warn")
+	local summary = string.format("Elite-Utility-Hub Loaded (%d/%d modules in %.2fs)", loadedCount, #modules, elapsed)
+	_G.EliteLog(summary, loadedCount == #modules and "success" or "warn")
+
+	local contentText = string.format("Elite-Utility-Hub is now active. Loaded %d/%d modules in %.2fs.", loadedCount, #modules, elapsed)
+	if #failedModules > 0 then
+		contentText = contentText .. "\nFailed: " .. table.concat(failedModules, ", ")
+	end
+
 	_G.MainTab:CreateParagraph({
 		Title = "Welcome!",
-		Content = string.format("Elite-Utility-Hub is now active. Loaded %d/%d modules in %.2fs.", loadedCount, totalCount, elapsed),
+		Content = contentText,
 	})
 end)
