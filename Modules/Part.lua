@@ -668,11 +668,7 @@ table.insert(globalConns, Players.PlayerAdded:Connect(function(p)
 end))
 
 table.insert(globalConns, Players.PlayerRemoving:Connect(function(p)
-   if p.Name == _G.EliteTargetName then
-      _G.EliteTargetName = ""
-   end
-   RefreshPlayers(true, p)
-end))
+
    if p.Name == _G.EliteTargetName then
       _G.EliteTargetName = ""
    end
@@ -717,6 +713,14 @@ local function UpdateQuickHudVisuals()
       local active = (_activeMode == modeName)
       btn.BackgroundColor3 = active and Color3.fromRGB(50, 125, 220) or Color3.fromRGB(28, 31, 38)
    end
+end
+
+local function StopActiveLoop(zeroVel)
+   if activeModeConn then
+      activeModeConn:Disconnect()
+      activeModeConn = nil
+   end
+   CleanupAllControlledParts(zeroVel)
 end
 
 local function StartModeLoop()
@@ -1375,8 +1379,6 @@ Tab:CreateButton({
 })
 
 Tab:CreateSection("Elite Assassination")
-
-local isSyncingVictim = false
 
 PlayerDropdown = Tab:CreateDropdown({
    Name = "Select Victim",
