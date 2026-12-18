@@ -269,11 +269,6 @@ local function CleanupAllControlledParts(zeroVel)
    lastSafeSelfCF = nil
 end
 
-local function GetControlledParts(myHrp)
-   local found = {}
-   local myPos = myHrp.Position
-   local maxRange = _G.ElitePartRange
-
    local function GetControlledParts(myHrp, targetHrp)
    local found = {}
    local myPos = myHrp.Position
@@ -628,9 +623,8 @@ local function StopActiveLoop(zeroVel)
    CleanupAllControlledParts(zeroVel)
 end
 
-local targetHRP = _G.GetEliteTarget() or myHrp
-      if not (targetHRP and targetHRP.Parent) then return end
-      local parts = GetControlledParts(myHrp, targetHRP)
+local function StartModeLoop()
+   if activeModeConn then activeModeConn:Disconnect() end
 
    local orbitAngle = 0
    activeModeConn = RunService.Heartbeat:Connect(function(dt)
@@ -662,9 +656,9 @@ local targetHRP = _G.GetEliteTarget() or myHrp
          end
       end
 
-      local parts = GetControlledParts(myHrp)
       local targetHRP = _G.GetEliteTarget() or myHrp
       if not (targetHRP and targetHRP.Parent) then return end
+      local parts = GetControlledParts(myHrp, targetHRP)
 
       local targetingSelf = (targetHRP == myHrp)
       local nowTime = os.clock()
