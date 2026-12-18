@@ -174,7 +174,7 @@ _G.EliteOrbitRadius = 20
 _G.EliteOrbitHeight = 5
 _G.EliteOrbitSpeed = 4
 _G.EliteBlastPower = 220
-
+_G.EliteMaxParts = 60
 _G.EliteSwarmEnabled = false
 _G.EliteOrbitEnabled = false
 _G.EliteVortexEnabled = false
@@ -247,6 +247,7 @@ local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
    if cData then
       if cData.pos and cData.pos.Parent then cData.pos:Destroy() end
       if cData.ori and cData.ori.Parent then cData.ori:Destroy() end
+      if cData.att and cData.att.Parent then cData.att:Destroy() end
    end
 
    if part and part.Parent and zeroVel then
@@ -257,9 +258,6 @@ local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
    end
 
    local function finalizeRestore()
-      if cData and cData.att and cData.att.Parent then
-         cData.att:Destroy()
-      end
       if part and part.Parent and orig then
          part.CanCollide = orig.CanCollide
          part.CanTouch = orig.CanTouch
@@ -268,12 +266,26 @@ local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
    end
 
    if delayRestoreSec and delayRestoreSec > 0 then
-      -- Keep NoCollision + CanTouch=false briefly so blasted parts cannot hurt/fling you on exit
       if part and part.Parent then
          part.CanCollide = false
          part.CanTouch = false
       end
-      task.delay(delayRestoreSec, finalizeRestore)
+      task.spawn(function()
+         local waited = 0
+         local minClear = (part and part.Parent and (part.Size.Magnitude * 0.5 + 10)) or 14
+         task.wait(delayRestoreSec)
+         waited += delayRestoreSec
+         -- Wait until the blasted part has cleared your body before turning collisions back on
+         while waited < 2.5 and part and part.Parent do
+            local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp or (part.Position - hrp.Position).Magnitude >= minClear then
+               break
+            end
+            task.wait(0.15)
+            waited += 0.15
+         end
+         finalizeRestore()
+      end)
    else
       finalizeRestore()
    end
@@ -303,7 +315,7 @@ local function CleanupAllControlledParts(zeroVel)
 end
 
 local function GetControlledParts(myHrp, targetHrp)
-   local found = {}
+   local candidates = {}
    local staleLoose = {}
    local toRelease = {}
 
@@ -318,14 +330,15 @@ local function GetControlledParts(myHrp, targetHrp)
       else
          local distMe = (part.Position - myPos).Magnitude
          local distTarget = (part.Position - targetPos).Magnitude
-         if math.min(distMe, distTarget) <= maxRange then
+         local minDist = math.min(distMe, distTarget)
+         if minDist <= maxRange then
             local ownedOk = true
             if _onlyOwnedParts and type(isnetworkowner) == "function" then
                local ok, owned = pcall(isnetworkowner, part)
                ownedOk = (not ok) or owned
             end
             if ownedOk then
-               table.insert(found, part)
+               table.insert(candidates, { part = part, dist = distMe })
             else
                table.insert(toRelease, part)
             end
@@ -338,10 +351,24 @@ local function GetControlledParts(myHrp, targetHrp)
    for _, part in ipairs(staleLoose) do
       LoosePartsMap[part] = nil
    end
+
+   local maxParts = _G.EliteMaxParts or 60
+   if #candidates > maxParts then
+      table.sort(candidates, function(a, b) return a.dist < b.dist end)
+      for i = maxParts + 1, #candidates do
+         table.insert(toRelease, candidates[i].part)
+         candidates[i] = nil
+      end
+   end
+
    for _, part in ipairs(toRelease) do
       ReleaseSinglePart(part, false, 0)
    end
 
+   local found = {}
+   for i = 1, math.min(#candidates, maxParts) do
+      found[i] = candidates[i].part
+   end
    return found
 end
 
@@ -356,7 +383,6 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
       }
    end
 
-   -- Keep parts completely harmless to you: enforce keep-out bubble + CanTouch off
    myHrp = myHrp or (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart"))
    local safeTargetPos = EnforcePersonalKeepOut(targetPos, part, myHrp)
 
@@ -368,14 +394,11 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
    if part.CanTouch then part.CanTouch = false end
    if part.CanQuery then part.CanQuery = false end
 
-   local curChar = LP.Character
    local cData = PartConstraints[part]
    if not cData or not cData.att or not cData.att.Parent then
       local att = Instance.new("Attachment")
       att.Name = "ElitePartAtt"
       att.Parent = part
-
-      RebuildPartNoCollide(part, att, curChar)
 
       local ap = Instance.new("AlignPosition")
       ap.Name = "ElitePartPos"
@@ -394,11 +417,8 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
       ao.CFrame = part.CFrame.Rotation
       ao.Parent = part
 
-      cData = { att = att, pos = ap, ori = ao, charRef = curChar }
+      cData = { att = att, pos = ap, ori = ao }
       PartConstraints[part] = cData
-   elseif cData.charRef ~= curChar then
-      cData.charRef = curChar
-      RebuildPartNoCollide(part, cData.att, curChar)
    end
 
    local mass = math.max(part.AssemblyMass, 1)
@@ -413,8 +433,8 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
    if targetRot and _G.EliteShapeAlign then
       cData.ori.Enabled = true
       cData.ori.MaxTorque = fLimit
-      cData.ori.MaxAngularVelocity = 40
-      cData.ori.Responsiveness = 25
+      cData.ori.MaxAngularVelocity = 28
+      cData.ori.Responsiveness = 20
       cData.ori.CFrame = targetRot
    else
       cData.ori.Enabled = false
@@ -593,26 +613,66 @@ local function IsTargetablePlayer(plr)
    return true
 end
 
-local function RefreshPlayers(silent)
+local isSyncingVictim = false
+
+local function RefreshPlayers(silent, leavingPlr)
    local pList = {}
+   local selectedLabel = nil
+
    for _, v in ipairs(Players:GetPlayers()) do
-      if IsTargetablePlayer(v) then
-         table.insert(pList, string.format("%s (@%s)", v.DisplayName, v.Name))
+      if v ~= leavingPlr and IsTargetablePlayer(v) then
+         local entry = string.format("%s (@%s)", v.DisplayName, v.Name)
+         table.insert(pList, entry)
+         if v.Name == _G.EliteTargetName then
+            selectedLabel = entry
+         end
       end
    end
+
    if #pList == 0 then
       table.insert(pList, "No valid targets")
    end
+
    if PlayerDropdown and PlayerDropdown.Refresh then
+      isSyncingVictim = true
       pcall(function() PlayerDropdown:Refresh(pList, true) end)
+      if selectedLabel and PlayerDropdown.Set then
+         local okSet = pcall(function() PlayerDropdown:Set({ selectedLabel }) end)
+         if not okSet then
+            pcall(function() PlayerDropdown:Set(selectedLabel) end)
+         end
+      end
+      isSyncingVictim = false
    end
+
    if not silent then
       Log("Player list refreshed (" .. #pList .. " entries)", "info")
    end
 end
 
-table.insert(globalConns, Players.PlayerAdded:Connect(function() RefreshPlayers(true) end))
+local function HookPlayerTeamUpdate(plr)
+   table.insert(globalConns, plr:GetPropertyChangedSignal("Team"):Connect(function()
+      if _skipTeam then
+         RefreshPlayers(true)
+      end
+   end))
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+   HookPlayerTeamUpdate(p)
+end
+
+table.insert(globalConns, Players.PlayerAdded:Connect(function(p)
+   HookPlayerTeamUpdate(p)
+   RefreshPlayers(true)
+end))
+
 table.insert(globalConns, Players.PlayerRemoving:Connect(function(p)
+   if p.Name == _G.EliteTargetName then
+      _G.EliteTargetName = ""
+   end
+   RefreshPlayers(true, p)
+end))
    if p.Name == _G.EliteTargetName then
       _G.EliteTargetName = ""
    end
@@ -659,25 +719,23 @@ local function UpdateQuickHudVisuals()
    end
 end
 
-local function StopActiveLoop(zeroVel)
-   if activeModeConn then
-      activeModeConn:Disconnect()
-      activeModeConn = nil
-   end
-   CleanupAllControlledParts(zeroVel)
-end
-
 local function StartModeLoop()
    if activeModeConn then activeModeConn:Disconnect() end
 
    local orbitAngle = 0
+   local lastScanTime = 0
+   local lastSimTime = 0
+   local cachedParts = {}
+
    activeModeConn = RunService.Heartbeat:Connect(function(dt)
       if not _activeMode then
          StopActiveLoop(true)
          return
       end
 
-      if _expandSimRadius and type(sethiddenproperty) == "function" then
+      local nowTime = os.clock()
+      if _expandSimRadius and (nowTime - lastSimTime) >= 0.5 and type(sethiddenproperty) == "function" then
+         lastSimTime = nowTime
          pcall(sethiddenproperty, LP, "SimulationRadius", math.huge)
       end
 
@@ -686,31 +744,43 @@ local function StartModeLoop()
       local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
       if not myHrp then return end
 
-      -- Self anti-fling velocity guard while manipulating parts
-      if myHum and myHum.Health > 0 then
-         if myHrp.AssemblyAngularVelocity.Magnitude > 35 then
+      -- True fling protection only (>320 SPS), never snaps back normal movement
+      if myHum and myHum.Health > 0 and not myHum.PlatformStand then
+         if myHrp.AssemblyAngularVelocity.Magnitude > 45 then
             myHrp.AssemblyAngularVelocity = Vector3.zero
          end
-         if myHrp.AssemblyLinearVelocity.Magnitude < 115 then
+         if myHrp.AssemblyLinearVelocity.Magnitude < 130 then
             lastSafeSelfCF = myHrp.CFrame
-         elseif not myHum.PlatformStand and myHrp.AssemblyLinearVelocity.Magnitude > 160 then
+         elseif myHrp.AssemblyLinearVelocity.Magnitude > 320 then
             myHrp.AssemblyLinearVelocity = Vector3.zero
             myHrp.AssemblyAngularVelocity = Vector3.zero
             if lastSafeSelfCF then myHrp.CFrame = lastSafeSelfCF end
          end
+      else
+         lastSafeSelfCF = nil
       end
 
       local targetHRP = _G.GetEliteTarget() or myHrp
       if not (targetHRP and targetHRP.Parent) then return end
-      local parts = GetControlledParts(myHrp, targetHRP)
+
+      -- Refresh part list every 0.15s instead of every Heartbeat frame
+      if (nowTime - lastScanTime) >= 0.15 then
+         lastScanTime = nowTime
+         cachedParts = GetControlledParts(myHrp, targetHRP)
+      end
+
+      local parts = {}
+      for _, p in ipairs(cachedParts) do
+         if p and p.Parent and not p.Anchored then
+            table.insert(parts, p)
+         end
+      end
 
       local targetingSelf = (targetHRP == myHrp)
-      local nowTime = os.clock()
       local mode = _activeMode
 
       if mode == "Swarm" then
          if targetingSelf then
-            -- Form a protective swirling shell around you instead of colliding into your torso
             local count = math.max(#parts, 1)
             for i, part in ipairs(parts) do
                local ang = (nowTime * 2) + ((i - 1) * (math.pi * 2 / count))
@@ -782,8 +852,8 @@ local function StartModeLoop()
          local tCF = targetHRP.CFrame
          local virtualCount = 100
          local autoScale = 1
-         if targetingSelf then
-            if myHum then autoScale = math.clamp(myHum.HipHeight / 2, 0.5, 5) end
+         if targetingSelf and myHum then
+            autoScale = math.clamp(myHum.HipHeight / 2, 0.5, 5)
          end
          local totalScale = autoScale * _G.EliteShapeScale
          local masterOffset = CFrame.new(_G.EliteShapeX, _G.EliteShapeY, _G.EliteShapeZ)
@@ -850,30 +920,29 @@ local function BlastControlledParts()
       end
    end
 
-   if #launchedParts == 0 then
-      local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-      if myHrp then
-         launchedParts = GetControlledParts(myHrp)
-      end
+   local victimHrp = _G.GetEliteTarget()
+   local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+
+   if #launchedParts == 0 and myHrp then
+      launchedParts = GetControlledParts(myHrp, victimHrp or myHrp)
    end
 
-   local blastMsg = string.format("Blasted %d part%s (%d SPS)!", #launchedParts, #launchedParts == 1 and "" or "s", _G.EliteBlastPower)
-   Log(blastMsg, "success")
-   Notify("Elite Blast", blastMsg, 3)
+   if #launchedParts == 0 then
+      Log("No controlled parts in range to blast", "warn")
+      Notify("Elite Blast", "No controlled parts in range to blast!", 2.5)
+      return
+   end
 
-   local victimHrp = _G.GetEliteTarget()
    local cam = workspace.CurrentCamera
-   local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
    local aimDir = (cam and cam.CFrame.LookVector) or (myHrp and myHrp.CFrame.LookVector) or Vector3.new(0, 0, -1)
 
-   -- Release constraints cleanly with a 0.5s grace period before restoring collisions/touch
    if activeModeConn then
       activeModeConn:Disconnect()
       activeModeConn = nil
    end
 
    for _, part in ipairs(launchedParts) do
-      ReleaseSinglePart(part, false, 0.5)
+      ReleaseSinglePart(part, false, 0.85)
       local dir
       if victimHrp then
          local d = (victimHrp.Position + Vector3.new(0, 1.5, 0)) - part.Position
@@ -884,7 +953,6 @@ local function BlastControlledParts()
       part.AssemblyLinearVelocity = dir * _G.EliteBlastPower
    end
 
-   -- Sync toggles back to OFF without calling CleanupAllControlledParts(true)
    isSyncingToggles = true
    _activeMode = nil
    _G.EliteSwarmEnabled = false
@@ -902,7 +970,9 @@ local function BlastControlledParts()
    NextAvailableSlot = 1
    isSyncingToggles = false
 
-   Log(string.format("Blasted %d parts (%d SPS)!", #launchedParts, _G.EliteBlastPower), "success")
+   local blastMsg = string.format("Blasted %d part%s (%d SPS)!", #launchedParts, #launchedParts == 1 and "" or "s", _G.EliteBlastPower)
+   Log(blastMsg, "success")
+   Notify("Elite Blast", blastMsg, 3)
 end
 -- PC Keybind [F] for Blast
 table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
@@ -1058,6 +1128,16 @@ Tab:CreateToggle({
       _quickHudEnabled = V
       if V then BuildQuickHud() else DestroyQuickHud() end
    end,
+})
+
+Tab:CreateSlider({
+   Name = "Max Controlled Parts (FPS Cap)",
+   Range = {10, 200},
+   Increment = 5,
+   Suffix = "Parts",
+   CurrentValue = 60,
+   Flag = "P_MaxParts",
+   Callback = function(V) _G.EliteMaxParts = V end,
 })
 
 ModeToggles.Swarm = Tab:CreateToggle({
@@ -1342,6 +1422,12 @@ Tab:CreateInput({
          end
       end
       Log("No player matched: " .. Text, "warn")
+   end,
+})
+Tab:CreateButton({
+   Name = "Refresh Player List",
+   Callback = function()
+      RefreshPlayers(false)
    end,
 })
 Tab:CreateToggle({
