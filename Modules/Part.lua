@@ -3,7 +3,29 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local StarterGui = game:GetService("StarterGui")
 
+local function Notify(title, text, duration)
+   local rf = rawget(_G, "Rayfield") or (type(Rayfield) == "table" and Rayfield) or nil
+   if rf and type(rf.Notify) == "function" then
+      pcall(function()
+         rf:Notify({
+            Title = title,
+            Content = text,
+            Duration = duration or 3,
+            Image = 4483362458,
+         })
+      end)
+   else
+      pcall(function()
+         StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = duration or 3,
+         })
+      end)
+   end
+end
 local LP = Players.LocalPlayer
 local Tab = _G.PartTab
 if not Tab then return warn("Elite-Hub: PartTab not found!") end
@@ -109,9 +131,9 @@ local function DisableKillBrickImmunity()
 end
 
 -- [ 2. LOOSE PART CACHE (ZERO PER-FRAME WORKSPACE SCANS) ]
-local LoosePartsMap = setmetatable({}, { __mode = "k" }) -- [BasePart] = true
-local PartOrigProps = setmetatable({}, { __mode = "k" }) -- [BasePart] = { CanCollide, CanTouch, CanQuery }
-local PartConstraints = setmetatable({}, { __mode = "k" }) -- [BasePart] = { att, pos, ori }
+local LoosePartsMap = {} -- [BasePart] = true
+local PartOrigProps = {} -- [BasePart] = { CanCollide, CanTouch, CanQuery }
+local PartConstraints = {} -- [BasePart] = { att, pos, ori }
 
 local function IsCharacterDescendant(inst)
    local model = inst:FindFirstAncestorOfClass("Model")
@@ -258,10 +280,21 @@ local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
 end
 
 local function CleanupAllControlledParts(zeroVel)
+   local toRelease = {}
+   local seen = {}
    for part in pairs(PartConstraints) do
-      ReleaseSinglePart(part, zeroVel, 0)
+      if not seen[part] then
+         seen[part] = true
+         table.insert(toRelease, part)
+      end
    end
    for part in pairs(PartOrigProps) do
+      if not seen[part] then
+         seen[part] = true
+         table.insert(toRelease, part)
+      end
+   end
+   for _, part in ipairs(toRelease) do
       ReleaseSinglePart(part, zeroVel, 0)
    end
    table.clear(PartRegistry)
@@ -269,16 +302,19 @@ local function CleanupAllControlledParts(zeroVel)
    lastSafeSelfCF = nil
 end
 
-   local function GetControlledParts(myHrp, targetHrp)
+local function GetControlledParts(myHrp, targetHrp)
    local found = {}
+   local staleLoose = {}
+   local toRelease = {}
+
    local myPos = myHrp.Position
    local targetPos = targetHrp and targetHrp.Position or myPos
    local maxRange = _G.ElitePartRange
 
    for part in pairs(LoosePartsMap) do
       if not part or not part.Parent or part.Anchored or IsCharacterDescendant(part) then
-         LoosePartsMap[part] = nil
-         ReleaseSinglePart(part, false, 0)
+         table.insert(staleLoose, part)
+         table.insert(toRelease, part)
       else
          local distMe = (part.Position - myPos).Magnitude
          local distTarget = (part.Position - targetPos).Magnitude
@@ -291,13 +327,21 @@ end
             if ownedOk then
                table.insert(found, part)
             else
-               ReleaseSinglePart(part, false, 0)
+               table.insert(toRelease, part)
             end
          else
-            ReleaseSinglePart(part, false, 0)
+            table.insert(toRelease, part)
          end
       end
    end
+
+   for _, part in ipairs(staleLoose) do
+      LoosePartsMap[part] = nil
+   end
+   for _, part in ipairs(toRelease) do
+      ReleaseSinglePart(part, false, 0)
+   end
+
    return found
 end
 
@@ -744,8 +788,14 @@ local function StartModeLoop()
          local totalScale = autoScale * _G.EliteShapeScale
          local masterOffset = CFrame.new(_G.EliteShapeX, _G.EliteShapeY, _G.EliteShapeZ)
 
+         local staleReg = {}
          for p in pairs(PartRegistry) do
-            if not p.Parent or p.Anchored then PartRegistry[p] = nil end
+            if not p or not p.Parent or p.Anchored then
+               table.insert(staleReg, p)
+            end
+         end
+         for _, p in ipairs(staleReg) do
+            PartRegistry[p] = nil
          end
 
          for _, part in ipairs(parts) do
@@ -807,10 +857,9 @@ local function BlastControlledParts()
       end
    end
 
-   if #launchedParts == 0 then
-      Log("No controlled parts in range to blast", "warn")
-      return
-   end
+   local blastMsg = string.format("Blasted %d part%s (%d SPS)!", #launchedParts, #launchedParts == 1 and "" or "s", _G.EliteBlastPower)
+   Log(blastMsg, "success")
+   Notify("Elite Blast", blastMsg, 3)
 
    local victimHrp = _G.GetEliteTarget()
    local cam = workspace.CurrentCamera
@@ -1247,6 +1296,8 @@ Tab:CreateButton({
 
 Tab:CreateSection("Elite Assassination")
 
+local isSyncingVictim = false
+
 PlayerDropdown = Tab:CreateDropdown({
    Name = "Select Victim",
    Options = { "Loading..." },
@@ -1254,6 +1305,7 @@ PlayerDropdown = Tab:CreateDropdown({
    MultipleOptions = false,
    Flag = "VictimDropdown",
    Callback = function(Option)
+      if isSyncingVictim then return end
       local chosen = (type(Option) == "table" and Option[1]) or Option
       if type(chosen) ~= "string" then return end
       local username = chosen:match("%(@([%w_]+)%)%s*$") or chosen:match("@([%w_]+)")
@@ -1272,22 +1324,26 @@ Tab:CreateInput({
       local query = string.lower((Text or ""):match("^%s*(.-)%s*$") or "")
       if query == "" then return end
       for _, p in ipairs(Players:GetPlayers()) do
-         if p ~= LP and (string.find(string.lower(p.Name), query, 1, true) or string.find(string.lower(p.DisplayName), query, 1, true)) then
+         if IsTargetablePlayer(p) and (string.find(string.lower(p.Name), query, 1, true) or string.find(string.lower(p.DisplayName), query, 1, true)) then
             _G.EliteTargetName = p.Name
-            Log("Matched Victim: " .. p.DisplayName .. " (@" .. p.Name .. ")", "success")
+            local entryLabel = string.format("%s (@%s)", p.DisplayName, p.Name)
+
+            if PlayerDropdown and PlayerDropdown.Set then
+               isSyncingVictim = true
+               local okSet = pcall(function() PlayerDropdown:Set({ entryLabel }) end)
+               if not okSet then
+                  pcall(function() PlayerDropdown:Set(entryLabel) end)
+               end
+               isSyncingVictim = false
+            end
+
+            Log("Matched Victim: " .. entryLabel, "success")
             return
          end
       end
       Log("No player matched: " .. Text, "warn")
    end,
 })
-Tab:CreateButton({
-   Name = "Refresh Player List",
-   Callback = function()
-      RefreshPlayers(false)
-   end,
-})
-
 Tab:CreateToggle({
    Name = "Skip Friends",
    CurrentValue = false,
