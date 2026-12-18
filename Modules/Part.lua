@@ -335,11 +335,18 @@ local function EnsureRestoreLoop()
 			elseif now >= info.restoreAt then
 				local clear = true
 				if hrpPos and now < info.maxWaitAt then
-					local d = part.Position - hrpPos
-					if (d.X * d.X + d.Y * d.Y + d.Z * d.Z) < info.minClearSq then
+					local rel = part.Position - hrpPos
+					local distSq = rel.X * rel.X + rel.Y * rel.Y + rel.Z * rel.Z
+					local inFrontEnough = (not info.launchDir) or (rel:Dot(info.launchDir) > info.frontClear)
+					local nearTarget = info.targetHrp and info.targetHrp.Parent
+						and distSq > 25
+						and ((part.Position - info.targetHrp.Position).Magnitude < 12)
+
+					if not nearTarget and (distSq < info.minClearSq or not inFrontEnough) then
 						clear = false
 					end
 				end
+
 				if clear then
 					local orig = info.orig
 					PendingRestore[part] = nil
@@ -376,7 +383,7 @@ local function EnforcePersonalKeepOut(targetPos, partSizeMag, myHrpPos, partPos)
 	return targetPos
 end
 
-local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
+local function ReleaseSinglePart(part, zeroVel, delayRestoreSec, launchDir, victimHrp)
 	local cData = PartConstraints[part]
 	local orig = PartOrigProps[part]
 	PartConstraints[part] = nil
@@ -401,13 +408,17 @@ local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
 	if delayRestoreSec and delayRestoreSec > 0 and orig.CanCollide then
 		if part.CanCollide then part.CanCollide = false end
 		if part.CanTouch then part.CanTouch = false end
-		local minClear = (part.Size.Magnitude * 0.5) + 10
+		local halfSize = part.Size.Magnitude * 0.5
+		local minClear = launchDir and math.min(halfSize + 5, 14) or (halfSize + 10)
 		local now = os.clock()
 		PendingRestore[part] = {
 			orig = orig,
 			restoreAt = now + delayRestoreSec,
-			maxWaitAt = now + math.max(delayRestoreSec + 1.5, 2.5),
+			maxWaitAt = now + (launchDir and 1.5 or math.max(delayRestoreSec + 2.5, 4.5)),
 			minClearSq = minClear * minClear,
+			launchDir = launchDir,
+			frontClear = math.min(halfSize + 3.5, 12),
+			targetHrp = victimHrp,
 		}
 		EnsureRestoreLoop()
 	else
@@ -1219,6 +1230,7 @@ local function BlastControlledParts()
 
 	local cam = workspace.CurrentCamera
 	local aimDir = (cam and cam.CFrame.LookVector) or (myHrp and myHrp.CFrame.LookVector) or Vector3.new(0, 0, -1)
+	local focalPoint = cam and (cam.CFrame.Position + aimDir * 250) or nil
 
 	if activeModeConn then
 		activeModeConn:Disconnect()
@@ -1227,22 +1239,69 @@ local function BlastControlledParts()
 
 	local blastPow = _G.EliteBlastPower
 	local victimPos = victimHrp and (victimHrp.Position + Vector3.new(0, 1.5, 0)) or nil
+	local handledSet = {}
 
 	for i = 1, #launchedParts do
 		local part = launchedParts[i]
-		ReleaseSinglePart(part, false, 0.85)
+		handledSet[part] = true
+		
+		if PendingRestore[part] and not PartOrigProps[part] then
+			PartOrigProps[part] = PendingRestore[part].orig
+		end
+		if not PartOrigProps[part] then
+			PartOrigProps[part] = {
+				CanCollide = part.CanCollide,
+				CanTouch = part.CanTouch,
+				CanQuery = part.CanQuery,
+			}
+		end
+
 		local dir
 		if victimPos then
 			local d = victimPos - part.Position
 			dir = (d.Magnitude > 0.1) and d.Unit or aimDir
+		elseif focalPoint then
+			local d = focalPoint - part.Position
+			dir = (d.Magnitude > 1) and d.Unit or aimDir
 		else
 			dir = aimDir
 		end
+
+		local okConn, connected = pcall(part.GetConnectedParts, part, true)
+		if okConn and type(connected) == "table" then
+			for j = 1, #connected do
+				local sib = connected[j]
+				if sib and sib ~= part and sib.Parent and not handledSet[sib] and not sib.Anchored and not IsCharacterDescendant(sib) then
+					handledSet[sib] = true
+
+					if PendingRestore[sib] and not PartOrigProps[sib] then
+						PartOrigProps[sib] = PendingRestore[sib].orig
+					end
+					if not PartOrigProps[sib] then
+						PartOrigProps[sib] = {
+							CanCollide = sib.CanCollide,
+							CanTouch = sib.CanTouch,
+							CanQuery = sib.CanQuery,
+						}
+					end
+					ReleaseSinglePart(sib, false, 0.03, dir, victimHrp)
+				end
+			end
+		end
+
+		ReleaseSinglePart(part, false, 0.03, dir, victimHrp)
+
+		part.AssemblyAngularVelocity = Vector3.zero
 		part.AssemblyLinearVelocity = dir * blastPow
 	end
 
 	StopPartTracking()
-	RestoreSimRadius()
+	-- Keep SimulationRadius briefly so projectiles stay client-owned until impact, then restore
+	task.delay(0.8, function()
+		if not _activeMode then
+			RestoreSimRadius()
+		end
+	end)
 
 	isSyncingToggles = true
 	syncGeneration += 1
@@ -1273,11 +1332,14 @@ local function BlastControlledParts()
 	Log(blastMsg, "success")
 	Notify("Elite Blast", blastMsg, 3)
 end
-
--- PC Keybind [F] for Blast
-table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
-	if gpe or UIS:GetFocusedTextBox() then return end
-	if input.KeyCode == Enum.KeyCode.F and _activeMode ~= nil then
+-- PC Keybind [F] for Blast (works both in active modes and idle; ignores gpe so game binds/UI don't block it)
+local lastBlastKeyTime = 0
+table.insert(globalConns, UIS.InputBegan:Connect(function(input)
+	if UIS:GetFocusedTextBox() then return end
+	if input.KeyCode == Enum.KeyCode.F then
+		local now = os.clock()
+		if (now - lastBlastKeyTime) < 0.25 then return end
+		lastBlastKeyTime = now
 		BlastControlledParts()
 	end
 end))
