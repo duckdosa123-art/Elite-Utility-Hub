@@ -104,10 +104,11 @@ local ModuleMappings = {
 }
 
 local function IsValidSource(body)
-	if type(body) ~= "string" then return false end
-	local trimmed = body:match("^%s*(.-)%s*$") or ""
-	if trimmed == "" then return false end
-	if trimmed:match("^404:") or trimmed:match("^400:") or trimmed:match("^<") then
+	if type(body) ~= "string" or #body == 0 then return false end
+	-- Only inspect the start of the file (avoids heavy pattern matching on 40KB+ modules)
+	local head = body:sub(1, 200):match("^%s*(.*)$") or ""
+	if head == "" then return false end
+	if head:match("^404:") or head:match("^400:") or head:match("^<") then
 		return false
 	end
 	return true
@@ -117,7 +118,7 @@ local failedModules = {}
 
 local function LoadModule(fileName)
 	local ok, result = pcall(function()
-		return game:HttpGet(REPO_URL .. fileName)
+		return game:HttpGet(REPO_URL .. fileName .. "?t=" .. tostring(os.time()))
 	end)
 
 	if not ok or not IsValidSource(result) then
