@@ -1,6 +1,7 @@
 -- Tool.lua - Elite-Utility-Hub (Production)
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local CAS = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 local LP = Players.LocalPlayer
@@ -40,7 +41,7 @@ local _magnusPitchSpin = 0 -- +Backspin (lift), -Topspin (dip)
 local _magnusYawSpin = 0   -- +Curve Right, -Curve Left
 local _ignorePlayers = true
 local _showTrajectory = true
-local _mobileUseCrosshair = false -- Mobile defaults to Tap-to-Select; toggleable via HUD
+local _mobileUseCrosshair = false
 
 local _btoolsEnabled = false
 local _inspectorEnabled = false
@@ -49,9 +50,10 @@ local _clickTpEnabled = false
 local _telekinesisEnabled = false
 local _flashlightEnabled = false
 
-local _flashRange = 75
+local _flashRange = 80
 local _flashBrightness = 3.5
-local _flashAngle = 55
+local _flashAngle = 60
+local _flashShadows = false
 local _flashColor = Color3.fromRGB(255, 244, 214)
 
 -- [ TAP / AIM RAYCAST HELPER (PC + MOBILE SAFE) ]
@@ -188,8 +190,8 @@ table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
    end
 end))
 
--- [ 2. MAGNETO PROCEDURAL ANIMATION ENGINE (R6 & R15, UNINTERRUPTIBLE + OUTRO) ]
-local animState = "Idle" -- "Idle" | "Grabbing" | "Outro"
+-- [ 2. HUMAN-ANATOMICAL MAGNETO ANIMATION ENGINE (R6 & R15, UNINTERRUPTIBLE + OUTRO) ]
+local animState = "Idle"     -- "Idle" | "Grabbing" | "Outro"
 local animOutroKind = "drop" -- "drop" | "throw"
 local animBlend = 0
 local animOutroTimer = 0
@@ -260,7 +262,7 @@ local function EnsureMagnetoAnimLoop()
       animTime += dt
 
       if animState == "Grabbing" then
-         animBlend = math.min(animBlend + dt / 0.22, 1)
+         animBlend = math.min(animBlend + dt / 0.28, 1)
       elseif animState == "Outro" then
          animOutroTimer += dt
          local totalDur = (animOutroKind == "throw") and 0.42 or 0.30
@@ -288,7 +290,6 @@ local function EnsureMagnetoAnimLoop()
       local torso = isR15 and char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
       if not torso then return end
 
-      -- Compute aim angles toward held/thrown part in torso object space
       local pitchDeg, yawDeg = 0, 0
       if animTargetWorldPos then
          local rel = torso.CFrame:PointToObjectSpace(animTargetWorldPos)
@@ -297,7 +298,6 @@ local function EnsureMagnetoAnimLoop()
          yawDeg = math.clamp(math.deg(math.atan2(-rel.X, math.max(-rel.Z, 0.5))), -40, 40)
       end
 
-      -- Outro thrust / relax modifiers
       local throwThrust = 0
       local dropRelax = 0
       if animState == "Outro" then
@@ -308,7 +308,14 @@ local function EnsureMagnetoAnimLoop()
          end
       end
 
-      -- Subtle continuous channeling oscillation so hands never look static
+      -- Staged human easing: lift forward first, then fold inward toward temple
+      local raiseProgress = math.clamp(animBlend * 1.35, 0, 1)
+      local foldProgress = math.clamp((animBlend - 0.22) / 0.78, 0, 1)
+      if animState == "Outro" then
+         raiseProgress = animBlend
+         foldProgress = animBlend * (1 - dropRelax * 0.5)
+      end
+
       local waveA = math.sin(animTime * 2.4)
       local waveB = math.cos(animTime * 1.9)
 
@@ -321,45 +328,45 @@ local function EnsureMagnetoAnimLoop()
          local jLE = FindJointForPart(char, "LeftLowerArm")
          local jLW = FindJointForPart(char, "LeftHand")
 
-         -- Head: focused tilt tracking the part
          local neckRot = CFrame.Angles(
             math.rad(math.clamp(pitchDeg * 0.45, -20, 22)),
             math.rad(math.clamp(yawDeg * 0.4, -25, 25)),
-            math.rad(-7)
+            math.rad(-6)
          )
          ApplyJointBlend(jNeck, neckRot, animBlend)
 
-         -- Left Arm: Magneto hand raised to left temple
-         local templeDrop = dropRelax * 35 + throwThrust * 20
-         local leftUpperRot = CFrame.Angles(0, math.rad(-45), 0)
-            * CFrame.Angles(math.rad(-20 + templeDrop * 0.4), 0, 0)
-            * CFrame.Angles(0, 0, math.rad(-140 + templeDrop))
-         local leftElbowRot = CFrame.Angles(0, math.rad(60), 0)
-            * CFrame.Angles(0, 0, math.rad(-105 + templeDrop * 0.6))
-            * CFrame.Angles(math.rad(70), 0, 0)
-         local leftWristRot = CFrame.Angles(math.rad(15), math.rad(-20 + waveB * 4), math.rad(10))
+         -- Left Arm (anatomical R15): raise forward (110° X) & slightly out (-10° Z), roll (-25° Y), hinge elbow (100° X) to temple
+         local templeLower = dropRelax * 35 + throwThrust * 18
+         local lPitch = 110 - templeLower
+         local lOut = -10
+         local lRoll = -25 * foldProgress
+         local leftUpperRot = CFrame.Angles(0, 0, math.rad(lOut))
+            * CFrame.Angles(math.rad(lPitch), 0, 0)
+            * CFrame.Angles(0, math.rad(lRoll), 0)
+         local leftElbowRot = CFrame.Angles(math.rad(100 * foldProgress - templeLower * 0.5), 0, 0)
+         local leftWristRot = CFrame.Angles(math.rad(12), math.rad(15 + waveB * 3), math.rad(-15))
 
-         ApplyJointBlend(jLS, leftUpperRot, animBlend)
-         ApplyLocalJointBlend(jLE, leftElbowRot, animBlend)
-         ApplyLocalJointBlend(jLW, leftWristRot, animBlend)
+         ApplyJointBlend(jLS, leftUpperRot, raiseProgress)
+         ApplyLocalJointBlend(jLE, leftElbowRot, foldProgress)
+         ApplyLocalJointBlend(jLW, leftWristRot, foldProgress)
 
-         -- Right Arm: pointing straight to the part + dynamic hand/wrist rotation
+         -- Right Arm: pointing forward to held part with smooth palm/wrist rotation
          local rPitch = 86 + pitchDeg - (dropRelax * 35) + (throwThrust * 12)
          local rYaw = yawDeg + waveB * 3
          local rightUpperRot = CFrame.Angles(0, math.rad(rYaw), 0)
             * CFrame.Angles(math.rad(rPitch), 0, math.rad(6))
-         local rightElbowRot = CFrame.Angles(math.rad(18 * (1 - throwThrust)), 0, 0)
+         local rightElbowRot = CFrame.Angles(math.rad(16 * (1 - throwThrust)), 0, 0)
          local rightWristRot = CFrame.Angles(
-            math.rad(55 + waveA * 10 - throwThrust * 20),
-            math.rad(waveB * 18),
-            math.rad(-12 + waveA * 16)
+            math.rad(52 + waveA * 10 - throwThrust * 20),
+            math.rad(waveB * 16),
+            math.rad(-10 + waveA * 14)
          )
 
          ApplyJointBlend(jRS, rightUpperRot, animBlend)
          ApplyLocalJointBlend(jRE, rightElbowRot, animBlend)
          ApplyLocalJointBlend(jRW, rightWristRot, animBlend)
       else
-         -- R6 Rig
+         -- R6 Rig: raise arm forward first (rx), then angle inward (ry) to temple cleanly outside torso
          local jNeck = FindJointForPart(char, "Head")
          local jRS = FindJointForPart(char, "Right Arm")
          local jLS = FindJointForPart(char, "Left Arm")
@@ -367,17 +374,17 @@ local function EnsureMagnetoAnimLoop()
          local neckRot = CFrame.Angles(
             math.rad(math.clamp(pitchDeg * 0.45, -20, 22)),
             math.rad(math.clamp(yawDeg * 0.4, -25, 25)),
-            math.rad(-7)
+            math.rad(-6)
          )
          ApplyJointBlend(jNeck, neckRot, animBlend)
 
-         -- Left Arm touching left temple (verified R6 torso-space pose)
-         local templeDrop = dropRelax * 40 + throwThrust * 25
-         local leftRot = CFrame.Angles(math.rad(-15 + templeDrop * 0.3), 0, 0)
-            * CFrame.Angles(0, 0, math.rad(138 - templeDrop))
-         ApplyJointBlend(jLS, leftRot, animBlend)
+         local templeLower = dropRelax * 40 + throwThrust * 25
+         local lPitch = 138 - templeLower
+         local lInward = -50 * foldProgress
+         local leftRot = CFrame.Angles(0, math.rad(lInward), 0)
+            * CFrame.Angles(math.rad(lPitch), math.rad(waveB * 4), 0)
+         ApplyJointBlend(jLS, leftRot, raiseProgress)
 
-         -- Right Arm pointing at part + subtle hand/wrist roll
          local rPitch = 90 + pitchDeg - (dropRelax * 35) + (throwThrust * 10)
          local rightRot = CFrame.Angles(0, math.rad(yawDeg), 0)
             * CFrame.Angles(math.rad(rPitch), math.rad(waveA * 18), math.rad(waveB * 8))
@@ -402,7 +409,7 @@ local function TriggerMagnetoOutro(kind, lastPos)
    EnsureMagnetoAnimLoop()
 end
 
--- [ 3. TELEKINESIS HUD + NO-SELF-COLLISION + MAGNUS TRAJECTORY ]
+-- [ 3. TELEKINESIS HUD + CAMERA ZOOM LOCK + NO-SELF-COLLISION + MAGNUS TRAJECTORY ]
 local GravityGui = Instance.new("ScreenGui")
 GravityGui.Name = "EliteGravGui"
 GravityGui.Enabled = false
@@ -432,17 +439,20 @@ local function CreateHudButton(name, size, pos, anchor, color)
    return btn
 end
 
-local ThrowBtn  = CreateHudButton("THROW",  UDim2.fromOffset(78, 36), UDim2.new(0.5, -148, 0, 54), Vector2.new(0.5, 0), Color3.fromRGB(200, 50, 50))
-local FreezeBtn = CreateHudButton("FREEZE", UDim2.fromOffset(78, 36), UDim2.new(0.5, -64,  0, 54), Vector2.new(0.5, 0), Color3.fromRGB(45, 115, 210))
-local DropBtn   = CreateHudButton("DROP",   UDim2.fromOffset(78, 36), UDim2.new(0.5, 20,   0, 54), Vector2.new(0.5, 0), Color3.fromRGB(60, 62, 70))
-local DistPlus  = CreateHudButton("+",      UDim2.fromOffset(36, 36), UDim2.new(0.5, 84,   0, 54), Vector2.new(0.5, 0), Color3.fromRGB(35, 38, 45))
-local DistMinus = CreateHudButton("-",      UDim2.fromOffset(36, 36), UDim2.new(0.5, 126,  0, 54), Vector2.new(0.5, 0), Color3.fromRGB(35, 38, 45))
-local AimModeBtn = CreateHudButton("AIM: TAP", UDim2.fromOffset(98, 30), UDim2.new(0.5, 0, 0, 96), Vector2.new(0.5, 0), Color3.fromRGB(30, 34, 42))
+local ThrowBtn  = CreateHudButton("THROW",  UDim2.fromOffset(74, 34), UDim2.new(0.5, -158, 0, 52), Vector2.new(0.5, 0), Color3.fromRGB(200, 50, 50))
+local FreezeBtn = CreateHudButton("FREEZE", UDim2.fromOffset(74, 34), UDim2.new(0.5, -78,  0, 52), Vector2.new(0.5, 0), Color3.fromRGB(45, 115, 210))
+local DropBtn   = CreateHudButton("DROP",   UDim2.fromOffset(74, 34), UDim2.new(0.5, 2,    0, 52), Vector2.new(0.5, 0), Color3.fromRGB(60, 62, 70))
+local DistPlus  = CreateHudButton("D+",     UDim2.fromOffset(36, 34), UDim2.new(0.5, 64,   0, 52), Vector2.new(0.5, 0), Color3.fromRGB(35, 38, 45))
+local DistMinus = CreateHudButton("D-",     UDim2.fromOffset(36, 34), UDim2.new(0.5, 104,  0, 52), Vector2.new(0.5, 0), Color3.fromRGB(35, 38, 45))
+local VelPlus   = CreateHudButton("V+",     UDim2.fromOffset(36, 34), UDim2.new(0.5, 144,  0, 52), Vector2.new(0.5, 0), Color3.fromRGB(45, 38, 45))
+local VelMinus  = CreateHudButton("V-",     UDim2.fromOffset(36, 34), UDim2.new(0.5, 184,  0, 52), Vector2.new(0.5, 0), Color3.fromRGB(45, 38, 45))
+
+local AimModeBtn = CreateHudButton("AIM: TAP", UDim2.fromOffset(106, 28), UDim2.new(0.5, 0, 0, 92), Vector2.new(0.5, 0), Color3.fromRGB(30, 34, 42))
 AimModeBtn.Visible = UIS.TouchEnabled
 
 local StatusPill = Instance.new("TextLabel")
-StatusPill.Size = UDim2.fromOffset(230, 24)
-StatusPill.Position = UDim2.new(0.5, 0, 0, UIS.TouchEnabled and 130 or 96)
+StatusPill.Size = UDim2.fromOffset(290, 24)
+StatusPill.Position = UDim2.new(0.5, 0, 0, UIS.TouchEnabled and 124 or 92)
 StatusPill.AnchorPoint = Vector2.new(0.5, 0)
 StatusPill.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
 StatusPill.BackgroundTransparency = 0.25
@@ -482,8 +492,8 @@ local function RefreshTeleHudState()
    CH_H.Visible = showCH
    AimModeBtn.Text = _mobileUseCrosshair and "AIM: CROSSHAIR" or "AIM: TAP"
    StatusPill.Text = UIS.TouchEnabled
-      and string.format("Dist: %d | Speed: %d", _G.GrabDistance, _throwSpeed)
-      or string.format("Dist: %d | Speed: %d (Shift+Scroll) | RMB=Shoot", _G.GrabDistance, _throwSpeed)
+      and string.format("Dist: %d | Vel: %d", _G.GrabDistance, _throwSpeed)
+      or string.format("Dist: %d (Shift+Scroll) | Vel: %d (Ctrl+Scroll)", _G.GrabDistance, _throwSpeed)
 end
 RefreshTeleHudState()
 
@@ -547,11 +557,42 @@ end
 local grabbing = false
 local grabPart = nil
 local grabAtt, alignPos, alignOri, grabHighlight
-local grabHeartbeatConn, grabWheelConn, grabRmbConn
+local grabHeartbeatConn, grabRmbConn
 local grabOrigTrans = 0
 local grabNoCollideList = {}
 local lastSafeCharCF = nil
-local antiFlingGraceUntil = 0
+
+-- Camera Zoom Lock Helpers (only active while Shift or Ctrl is held during grab)
+local zoomLocked = false
+local savedMinZoom, savedMaxZoom = nil, nil
+
+local function UnlockCameraZoom()
+   if zoomLocked then
+      if savedMinZoom ~= nil then LP.CameraMinZoomDistance = savedMinZoom end
+      if savedMaxZoom ~= nil then LP.CameraMaxZoomDistance = savedMaxZoom end
+      savedMinZoom = nil
+      savedMaxZoom = nil
+      zoomLocked = false
+   end
+end
+
+local function LockCameraZoomToCurrent()
+   local cam = workspace.CurrentCamera
+   if not cam then return end
+   if not zoomLocked then
+      savedMinZoom = LP.CameraMinZoomDistance
+      savedMaxZoom = LP.CameraMaxZoomDistance
+      local curZoom = math.clamp((cam.CFrame.Position - cam.Focus.Position).Magnitude, 0.5, 400)
+      LP.CameraMinZoomDistance = curZoom
+      LP.CameraMaxZoomDistance = curZoom
+      zoomLocked = true
+   end
+end
+
+local function UnbindScrollAction()
+   pcall(CAS.UnbindAction, CAS, "EliteTeleScrollLock")
+   UnlockCameraZoom()
+end
 
 local function ClearNoCollideList(delaySec)
    local list = grabNoCollideList
@@ -667,8 +708,8 @@ local function ReleaseGrab(zeroVel, outroKind, keepNoCollideDelay)
    local lastPos = (grabPart and grabPart.Parent) and grabPart.Position or nil
    grabbing = false
    HideTrajectory()
+   UnbindScrollAction()
    if grabHeartbeatConn then grabHeartbeatConn:Disconnect() grabHeartbeatConn = nil end
-   if grabWheelConn then grabWheelConn:Disconnect() grabWheelConn = nil end
    if grabRmbConn then grabRmbConn:Disconnect() grabRmbConn = nil end
 
    if grabPart and grabPart.Parent then
@@ -688,7 +729,6 @@ local function ReleaseGrab(zeroVel, outroKind, keepNoCollideDelay)
    grabPart = nil
 
    ClearNoCollideList(keepNoCollideDelay or 0.25)
-   antiFlingGraceUntil = os.clock() + 0.45
 
    if outroKind then
       TriggerMagnetoOutro(outroKind, lastPos)
@@ -766,10 +806,43 @@ DistMinus.MouseButton1Click:Connect(function()
    _G.GrabDistance = math.clamp(_G.GrabDistance - 4, 5, 100)
    RefreshTeleHudState()
 end)
+VelPlus.MouseButton1Click:Connect(function()
+   _throwSpeed = math.clamp(_throwSpeed + 20, 50, 400)
+   RefreshTeleHudState()
+end)
+VelMinus.MouseButton1Click:Connect(function()
+   _throwSpeed = math.clamp(_throwSpeed - 20, 50, 400)
+   RefreshTeleHudState()
+end)
 
--- Track quick Right-Click on PC (drag RMB still rotates camera without shooting)
 local rmbDownTime = 0
 local rmbDownPos = Vector2.zero
+
+local function BindScrollAction()
+   UnbindScrollAction()
+   CAS:BindActionAtPriority("EliteTeleScrollLock", function(_, inputState, inputObj)
+      if not grabbing or UIS.TouchEnabled then
+         return Enum.ContextActionResult.Pass
+      end
+      local shiftHeld = UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift)
+      local ctrlHeld = UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)
+
+      if not (shiftHeld or ctrlHeld) then
+         return Enum.ContextActionResult.Pass
+      end
+
+      if inputState == Enum.UserInputState.Change and inputObj then
+         local delta = inputObj.Position.Z
+         if ctrlHeld then
+            _throwSpeed = math.clamp(_throwSpeed + delta * 15, 50, 400)
+         elseif shiftHeld then
+            _G.GrabDistance = math.clamp(_G.GrabDistance + delta * 3, 5, 100)
+         end
+         RefreshTeleHudState()
+      end
+      return Enum.ContextActionResult.Sink
+   end, false, 3500, Enum.UserInputType.MouseWheel)
+end
 
 local function TelekinesisActivate()
    if grabbing then
@@ -802,6 +875,7 @@ local function TelekinesisActivate()
 
    AttachNoCollideWithCharacter(target)
    StartMagnetoHoldAnim(target.Position)
+   BindScrollAction()
 
    grabHighlight = Instance.new("Highlight")
    grabHighlight.Name = "EliteTeleHighlight"
@@ -822,7 +896,7 @@ local function TelekinesisActivate()
    alignPos.Mode = Enum.PositionAlignmentMode.OneAttachment
    alignPos.Attachment0 = grabAtt
    alignPos.MaxForce = forceLimit
-   alignPos.MaxVelocity = 110 -- Anti-fling velocity cap for huge parts
+   alignPos.MaxVelocity = 110
    alignPos.Responsiveness = 22
    alignPos.Position = target.Position
    alignPos.Parent = target
@@ -840,18 +914,6 @@ local function TelekinesisActivate()
 
    Log("Telekinesis Grabbed: " .. target.Name, "info")
 
-   -- PC Scroll Wheel: Distance (normal) or Velocity (Shift+Scroll)
-   grabWheelConn = UIS.InputChanged:Connect(function(input)
-      if not grabbing or input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
-      if UIS:IsKeyDown(Enum.KeyCode.LeftShift) or UIS:IsKeyDown(Enum.KeyCode.RightShift) then
-         _throwSpeed = math.clamp(_throwSpeed + input.Position.Z * 15, 50, 400)
-      else
-         _G.GrabDistance = math.clamp(_G.GrabDistance + input.Position.Z * 3, 5, 100)
-      end
-      RefreshTeleHudState()
-   end)
-
-   -- PC Quick Right-Click to Shoot
    grabRmbConn = UIS.InputEnded:Connect(function(input)
       if grabbing and not UIS.TouchEnabled and input.UserInputType == Enum.UserInputType.MouseButton2 then
          local held = os.clock() - rmbDownTime
@@ -873,7 +935,19 @@ local function TelekinesisActivate()
          return
       end
 
-      -- Anti-fling protection on player's own HumanoidRootPart while holding giant parts
+      -- Keep camera zoom locked ONLY while Shift or Ctrl is held so normal scroll zooms freely
+      if not UIS.TouchEnabled then
+         local modHeld = UIS:IsKeyDown(Enum.KeyCode.LeftShift)
+            or UIS:IsKeyDown(Enum.KeyCode.RightShift)
+            or UIS:IsKeyDown(Enum.KeyCode.LeftControl)
+            or UIS:IsKeyDown(Enum.KeyCode.RightControl)
+         if modHeld then
+            LockCameraZoomToCurrent()
+         else
+            UnlockCameraZoom()
+         end
+      end
+
       if hrp and hum and hum.Health > 0 then
          if hrp.AssemblyAngularVelocity.Magnitude > 35 then
             hrp.AssemblyAngularVelocity = Vector3.zero
@@ -893,7 +967,6 @@ local function TelekinesisActivate()
       alignPos.MaxForce = fLim
       alignOri.MaxTorque = fLim
 
-      -- Bounding-radius safe orbit: huge parts always float around you, never through you
       local partRadius = grabPart.Size.Magnitude * 0.5
       local safeDist = math.max(_G.GrabDistance, partRadius + 5)
       local sideOffset = math.min(3.5 + partRadius * 0.25, 10)
@@ -902,7 +975,6 @@ local function TelekinesisActivate()
          + (cam.CFrame.LookVector * safeDist)
          + (cam.CFrame.RightVector * sideOffset)
 
-      -- Ensure holdPos stays outside character capsule radius
       if hrp then
          local toHold = holdPos - hrp.Position
          local minClearance = partRadius + 4.5
@@ -926,58 +998,69 @@ table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
    end
 end))
 
--- [ 4. DYNAMIC FLASHLIGHT ENGINE ]
-local flashPart, flashLight, flashConn = nil, nil, nil
+-- [ 4. DYNAMIC FLASHLIGHT ENGINE (Terrain Attachment SpotLight) ]
+local flashAtt, flashLight, flashConn = nil, nil, nil
 local flashCurrentCF = nil
 
 local function DisableFlashlight()
    if flashConn then flashConn:Disconnect() flashConn = nil end
-   if flashPart then flashPart:Destroy() flashPart = nil end
+   if flashAtt then flashAtt:Destroy() flashAtt = nil end
    flashLight = nil
    flashCurrentCF = nil
+end
+
+local function CreateFlashAttachment(cf)
+   if flashAtt then flashAtt:Destroy() end
+   flashAtt = Instance.new("Attachment")
+   flashAtt.Name = "EliteFlashlightAtt"
+   flashAtt.WorldCFrame = cf
+   flashAtt.Parent = workspace.Terrain
+
+   flashLight = Instance.new("SpotLight")
+   flashLight.Face = Enum.NormalId.Front
+   flashLight.Shadows = _flashShadows
+   flashLight.Range = _flashRange
+   flashLight.Brightness = _flashBrightness
+   flashLight.Angle = _flashAngle
+   flashLight.Color = _flashColor
+   flashLight.Enabled = true
+   flashLight.Parent = flashAtt
 end
 
 local function EnableFlashlight()
    DisableFlashlight()
    local cam = workspace.CurrentCamera
    flashCurrentCF = cam and cam.CFrame or CFrame.new()
-
-   flashPart = Instance.new("Part")
-   flashPart.Name = "EliteFlashlightEmitter"
-   flashPart.Size = Vector3.new(0.2, 0.2, 0.2)
-   flashPart.Transparency = 1
-   flashPart.Anchored = true
-   flashPart.CanCollide = false
-   flashPart.CanQuery = false
-   flashPart.CanTouch = false
-   flashPart.CFrame = flashCurrentCF
-   flashPart.Parent = ToolFxFolder
-
-   flashLight = Instance.new("SpotLight")
-   flashLight.Face = Enum.NormalId.Front
-   flashLight.Shadows = true
-   flashLight.Range = _flashRange
-   flashLight.Brightness = _flashBrightness
-   flashLight.Angle = _flashAngle
-   flashLight.Color = _flashColor
-   flashLight.Parent = flashPart
+   CreateFlashAttachment(flashCurrentCF)
 
    flashConn = RunService.RenderStepped:Connect(function(dt)
-      if not _flashlightEnabled or not flashPart or not flashLight then
+      if not _flashlightEnabled then
          DisableFlashlight()
          return
       end
       local c = workspace.CurrentCamera
       if not c then return end
 
+      if not flashAtt or not flashAtt.Parent or not flashLight or not flashLight.Parent then
+         CreateFlashAttachment(flashCurrentCF or c.CFrame)
+      end
+
       local char = LP.Character
       local head = char and char:FindFirstChild("Head")
-      local origin = head and (head.Position + c.CFrame.RightVector * 0.85) or c.CFrame.Position
-      local targetCF = CFrame.lookAlong(origin, c.CFrame.LookVector)
+      local isFirstPerson = (c.CFrame.Position - c.Focus.Position).Magnitude < 1.5
 
-      local alpha = 1 - math.exp(-22 * math.min(dt, 0.1))
+      -- Position clearly ahead of head/hair/accessories so the SpotLight is never blocked
+      local origin
+      if isFirstPerson or not head then
+         origin = c.CFrame.Position + (c.CFrame.LookVector * 1.4)
+      else
+         origin = head.Position + (c.CFrame.LookVector * 1.5) + (c.CFrame.RightVector * 0.6)
+      end
+
+      local targetCF = CFrame.lookAlong(origin, c.CFrame.LookVector)
+      local alpha = 1 - math.exp(-24 * math.min(dt, 0.1))
       flashCurrentCF = flashCurrentCF:Lerp(targetCF, alpha)
-      flashPart.CFrame = flashCurrentCF
+      flashAtt.WorldCFrame = flashCurrentCF
 
       local ray = workspace:Raycast(origin, c.CFrame.LookVector * _flashRange, BuildRayParams())
       local distScale = 1
@@ -988,6 +1071,7 @@ local function EnableFlashlight()
          end
       end
 
+      flashLight.Shadows = _flashShadows
       flashLight.Range = _flashRange
       flashLight.Angle = _flashAngle
       flashLight.Color = _flashColor
@@ -1193,7 +1277,6 @@ local function SyncAllEnabledTools()
          local hit = GetAimHit(false, 1500)
          local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
          if hit and hrp then
-            -- Preserves your initial facing rotation
             TeleportRootSafely(CFrame.new(hit.Position + Vector3.new(0, 3.5, 0)) * hrp.CFrame.Rotation)
             Log("Click Teleport Executed", "success")
          else
@@ -1309,11 +1392,18 @@ Tab:CreateToggle({
    end,
 })
 
+Tab:CreateToggle({
+   Name = "Flashlight Shadows",
+   CurrentValue = false,
+   Flag = "T_FlashShadows",
+   Callback = function(V) _flashShadows = V end,
+})
+
 Tab:CreateSlider({
    Name = "Flashlight Range",
    Range = {20, 140},
    Increment = 5,
-   CurrentValue = 75,
+   CurrentValue = 80,
    Flag = "T_FlashRange",
    Callback = function(V) _flashRange = V end,
 })
@@ -1448,6 +1538,22 @@ Tab:CreateButton({
 })
 
 Tab:CreateSection("Telekinesis & Magnus Trajectory")
+
+Tab:CreateParagraph({
+   Title = "Telekinesis Controls — PC",
+   Content = "• Left Click: Grab part under mouse cursor (or Drop if holding)\n"
+      .. "• Right Click (tap): Shoot / Throw held part (hold & drag RMB rotates camera)\n"
+      .. "• Normal Scroll: Zoom camera in/out normally\n"
+      .. "• Shift + Scroll: Change Hold Distance (camera zoom locked)\n"
+      .. "• Ctrl + Scroll: Change Launch Velocity (camera zoom locked)",
+})
+
+Tab:CreateParagraph({
+   Title = "Telekinesis Controls — Mobile",
+   Content = "• Aim Toggle (AIM: TAP / AIM: CROSSHAIR): Tap parts directly on screen or switch to center crosshair\n"
+      .. "• HUD Buttons: THROW (shoot), FREEZE (lock in air), DROP (release)\n"
+      .. "• D+ / D-: Change Hold Distance  |  V+ / V-: Change Launch Velocity",
+})
 
 Tab:CreateToggle({
    Name = "Elite Telekinesis (Magneto + Magnus)",
