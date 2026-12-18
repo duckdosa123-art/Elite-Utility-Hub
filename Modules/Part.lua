@@ -274,13 +274,20 @@ local function GetControlledParts(myHrp)
    local myPos = myHrp.Position
    local maxRange = _G.ElitePartRange
 
+   local function GetControlledParts(myHrp, targetHrp)
+   local found = {}
+   local myPos = myHrp.Position
+   local targetPos = targetHrp and targetHrp.Position or myPos
+   local maxRange = _G.ElitePartRange
+
    for part in pairs(LoosePartsMap) do
       if not part or not part.Parent or part.Anchored or IsCharacterDescendant(part) then
          LoosePartsMap[part] = nil
          ReleaseSinglePart(part, false, 0)
       else
-         local dist = (part.Position - myPos).Magnitude
-         if dist <= maxRange then
+         local distMe = (part.Position - myPos).Magnitude
+         local distTarget = (part.Position - targetPos).Magnitude
+         if math.min(distMe, distTarget) <= maxRange then
             local ownedOk = true
             if _onlyOwnedParts and type(isnetworkowner) == "function" then
                local ok, owned = pcall(isnetworkowner, part)
@@ -558,7 +565,7 @@ local function RefreshPlayers(silent)
       table.insert(pList, "No valid targets")
    end
    if PlayerDropdown and PlayerDropdown.Refresh then
-      pcall(function() PlayerDropdown:Refresh(pList) end)
+      pcall(function() PlayerDropdown:Refresh(pList, true) end)
    end
    if not silent then
       Log("Player list refreshed (" .. #pList .. " entries)", "info")
@@ -576,10 +583,25 @@ end))
 _G.GetEliteTarget = function()
    if not _G.EliteTargetEnabled or _G.EliteTargetName == "" then return nil end
    local targetPlayer = Players:FindFirstChild(_G.EliteTargetName)
+   if not targetPlayer then
+      local lowerTarget = string.lower(_G.EliteTargetName)
+      for _, p in ipairs(Players:GetPlayers()) do
+         if p ~= LP and (string.lower(p.Name) == lowerTarget or string.lower(p.DisplayName) == lowerTarget) then
+            targetPlayer = p
+            break
+         end
+      end
+   end
+
    if targetPlayer and IsTargetablePlayer(targetPlayer) and targetPlayer.Character then
-      local hrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-      local hum = targetPlayer.Character:FindFirstChildOfClass("Humanoid")
-      if hrp and hum and hum.Health > 0 then
+      local char = targetPlayer.Character
+      local hrp = char:FindFirstChild("HumanoidRootPart")
+         or char.PrimaryPart
+         or char:FindFirstChild("UpperTorso")
+         or char:FindFirstChild("Torso")
+         or char:FindFirstChild("Head")
+      local hum = char:FindFirstChildOfClass("Humanoid")
+      if hrp and (not hum or hum.Health > 0) then
          return hrp
       end
    end
@@ -606,8 +628,9 @@ local function StopActiveLoop(zeroVel)
    CleanupAllControlledParts(zeroVel)
 end
 
-local function StartModeLoop()
-   if activeModeConn then activeModeConn:Disconnect() end
+local targetHRP = _G.GetEliteTarget() or myHrp
+      if not (targetHRP and targetHRP.Parent) then return end
+      local parts = GetControlledParts(myHrp, targetHRP)
 
    local orbitAngle = 0
    activeModeConn = RunService.Heartbeat:Connect(function(dt)
@@ -1239,14 +1262,31 @@ PlayerDropdown = Tab:CreateDropdown({
    Callback = function(Option)
       local chosen = (type(Option) == "table" and Option[1]) or Option
       if type(chosen) ~= "string" then return end
-      local username = chosen:match("@([%w_]+)")
+      local username = chosen:match("%(@([%w_]+)%)%s*$") or chosen:match("@([%w_]+)")
       if username then
          _G.EliteTargetName = username
-         Log("Victim Set To: " .. username, "info")
+         Log("Victim Set To: " .. username, "success")
       end
    end,
 })
 
+Tab:CreateInput({
+   Name = "Or Type Victim Name (Optional)",
+   PlaceholderText = "Partial username or display name",
+   RemoveTextAfterFocusLost = false,
+   Callback = function(Text)
+      local query = string.lower((Text or ""):match("^%s*(.-)%s*$") or "")
+      if query == "" then return end
+      for _, p in ipairs(Players:GetPlayers()) do
+         if p ~= LP and (string.find(string.lower(p.Name), query, 1, true) or string.find(string.lower(p.DisplayName), query, 1, true)) then
+            _G.EliteTargetName = p.Name
+            Log("Matched Victim: " .. p.DisplayName .. " (@" .. p.Name .. ")", "success")
+            return
+         end
+      end
+      Log("No player matched: " .. Text, "warn")
+   end,
+})
 Tab:CreateButton({
    Name = "Refresh Player List",
    Callback = function()
