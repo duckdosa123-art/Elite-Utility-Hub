@@ -180,41 +180,93 @@ local NextAvailableSlot = 1
 local activeModeConn = nil
 local isSyncingToggles = false
 
-local function ReleaseSinglePart(part, zeroVel)
+local lastSafeSelfCF = nil
+
+local function EnforcePersonalKeepOut(targetPos, part, myHrp)
+   if not myHrp then return targetPos end
+   local partRad = part.Size.Magnitude * 0.5
+   local minSafeDist = partRad + 5.0
+   local offset = targetPos - myHrp.Position
+   if offset.Magnitude < minSafeDist then
+      local dir
+      if offset.Magnitude > 0.05 then
+         dir = offset.Unit
+      else
+         local flat = Vector3.new(part.Position.X - myHrp.Position.X, 0, part.Position.Z - myHrp.Position.Z)
+         dir = (flat.Magnitude > 0.05) and flat.Unit or Vector3.new(1, 0, 0)
+      end
+      return myHrp.Position + (dir * minSafeDist)
+   end
+   return targetPos
+end
+
+local function RebuildPartNoCollide(part, att, char)
+   for _, ch in ipairs(att:GetChildren()) do
+      if ch:IsA("NoCollisionConstraint") then ch:Destroy() end
+   end
+   if not char then return end
+   for _, charPart in ipairs(char:GetDescendants()) do
+      if charPart:IsA("BasePart") then
+         local nc = Instance.new("NoCollisionConstraint")
+         nc.Name = "EliteSelfNoCol"
+         nc.Part0 = part
+         nc.Part1 = charPart
+         nc.Parent = att
+      end
+   end
+end
+
+local function ReleaseSinglePart(part, zeroVel, delayRestoreSec)
    local cData = PartConstraints[part]
+   local orig = PartOrigProps[part]
+   PartConstraints[part] = nil
+   PartOrigProps[part] = nil
+
    if cData then
       if cData.pos and cData.pos.Parent then cData.pos:Destroy() end
       if cData.ori and cData.ori.Parent then cData.ori:Destroy() end
-      if cData.att and cData.att.Parent then cData.att:Destroy() end
-      PartConstraints[part] = nil
    end
 
-   local orig = PartOrigProps[part]
-   if part and part.Parent then
-      if orig then
+   if part and part.Parent and zeroVel then
+      pcall(function()
+         part.AssemblyLinearVelocity = Vector3.zero
+         part.AssemblyAngularVelocity = Vector3.zero
+      end)
+   end
+
+   local function finalizeRestore()
+      if cData and cData.att and cData.att.Parent then
+         cData.att:Destroy()
+      end
+      if part and part.Parent and orig then
          part.CanCollide = orig.CanCollide
          part.CanTouch = orig.CanTouch
          part.CanQuery = orig.CanQuery
       end
-      if zeroVel then
-         pcall(function()
-            part.AssemblyLinearVelocity = Vector3.zero
-            part.AssemblyAngularVelocity = Vector3.zero
-         end)
-      end
    end
-   PartOrigProps[part] = nil
+
+   if delayRestoreSec and delayRestoreSec > 0 then
+      -- Keep NoCollision + CanTouch=false briefly so blasted parts cannot hurt/fling you on exit
+      if part and part.Parent then
+         part.CanCollide = false
+         part.CanTouch = false
+      end
+      task.delay(delayRestoreSec, finalizeRestore)
+   else
+      finalizeRestore()
+   end
 end
 
 local function CleanupAllControlledParts(zeroVel)
    for part in pairs(PartConstraints) do
-      ReleaseSinglePart(part, zeroVel)
+      ReleaseSinglePart(part, zeroVel, 0)
    end
    for part in pairs(PartOrigProps) do
-      ReleaseSinglePart(part, zeroVel)
+      ReleaseSinglePart(part, zeroVel, 0)
    end
    table.clear(PartRegistry)
    NextAvailableSlot = 1
+   lastSafeSelfCF = nil
 end
 
 local function GetControlledParts(myHrp)
@@ -225,7 +277,7 @@ local function GetControlledParts(myHrp)
    for part in pairs(LoosePartsMap) do
       if not part or not part.Parent or part.Anchored or IsCharacterDescendant(part) then
          LoosePartsMap[part] = nil
-         ReleaseSinglePart(part, false)
+         ReleaseSinglePart(part, false, 0)
       else
          local dist = (part.Position - myPos).Magnitude
          if dist <= maxRange then
@@ -237,17 +289,17 @@ local function GetControlledParts(myHrp)
             if ownedOk then
                table.insert(found, part)
             else
-               ReleaseSinglePart(part, false)
+               ReleaseSinglePart(part, false, 0)
             end
          else
-            ReleaseSinglePart(part, false)
+            ReleaseSinglePart(part, false, 0)
          end
       end
    end
    return found
 end
 
-local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCollision)
+local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCollision, myHrp)
    if not part or not part.Parent then return end
 
    if not PartOrigProps[part] then
@@ -258,16 +310,26 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
       }
    end
 
-   local collideState = (enableCollision == true)
+   -- Keep parts completely harmless to you: enforce keep-out bubble + CanTouch off
+   myHrp = myHrp or (LP.Character and LP.Character:FindFirstChild("HumanoidRootPart"))
+   local safeTargetPos = EnforcePersonalKeepOut(targetPos, part, myHrp)
+
+   local distFromMe = myHrp and (part.Position - myHrp.Position).Magnitude or 999
+   local safeRadius = (part.Size.Magnitude * 0.5) + 6
+   local collideState = (enableCollision == true) and (distFromMe > safeRadius)
+
    if part.CanCollide ~= collideState then part.CanCollide = collideState end
    if part.CanTouch then part.CanTouch = false end
    if part.CanQuery then part.CanQuery = false end
 
+   local curChar = LP.Character
    local cData = PartConstraints[part]
    if not cData or not cData.att or not cData.att.Parent then
       local att = Instance.new("Attachment")
       att.Name = "ElitePartAtt"
       att.Parent = part
+
+      RebuildPartNoCollide(part, att, curChar)
 
       local ap = Instance.new("AlignPosition")
       ap.Name = "ElitePartPos"
@@ -286,8 +348,11 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
       ao.CFrame = part.CFrame.Rotation
       ao.Parent = part
 
-      cData = { att = att, pos = ap, ori = ao }
+      cData = { att = att, pos = ap, ori = ao, charRef = curChar }
       PartConstraints[part] = cData
+   elseif cData.charRef ~= curChar then
+      cData.charRef = curChar
+      RebuildPartNoCollide(part, cData.att, curChar)
    end
 
    local mass = math.max(part.AssemblyMass, 1)
@@ -295,9 +360,9 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
    local spd = speedOverride or _G.ElitePartSpeed
 
    cData.pos.MaxForce = fLimit
-   cData.pos.MaxVelocity = spd * 3
-   cData.pos.Responsiveness = math.clamp(12 + spd * 0.25, 12, 55)
-   cData.pos.Position = targetPos
+   cData.pos.MaxVelocity = math.min(spd * 2.5, 160)
+   cData.pos.Responsiveness = math.clamp(12 + spd * 0.25, 12, 50)
+   cData.pos.Position = safeTargetPos
 
    if targetRot and _G.EliteShapeAlign then
       cData.ori.Enabled = true
@@ -309,7 +374,6 @@ local function ForceMovePart(part, targetPos, targetRot, speedOverride, enableCo
       cData.ori.Enabled = false
    end
 end
-
 -- [ 4. SHAPE MATH GENERATORS ]
 local GOLDEN_ANGLE = math.pi * (3 - math.sqrt(5))
 
@@ -558,19 +622,46 @@ local function StartModeLoop()
 
       local myChar = LP.Character
       local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+      local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
       if not myHrp then return end
+
+      -- Self anti-fling velocity guard while manipulating parts
+      if myHum and myHum.Health > 0 then
+         if myHrp.AssemblyAngularVelocity.Magnitude > 35 then
+            myHrp.AssemblyAngularVelocity = Vector3.zero
+         end
+         if myHrp.AssemblyLinearVelocity.Magnitude < 115 then
+            lastSafeSelfCF = myHrp.CFrame
+         elseif not myHum.PlatformStand and myHrp.AssemblyLinearVelocity.Magnitude > 160 then
+            myHrp.AssemblyLinearVelocity = Vector3.zero
+            myHrp.AssemblyAngularVelocity = Vector3.zero
+            if lastSafeSelfCF then myHrp.CFrame = lastSafeSelfCF end
+         end
+      end
 
       local parts = GetControlledParts(myHrp)
       local targetHRP = _G.GetEliteTarget() or myHrp
       if not (targetHRP and targetHRP.Parent) then return end
 
+      local targetingSelf = (targetHRP == myHrp)
       local nowTime = os.clock()
       local mode = _activeMode
 
       if mode == "Swarm" then
-         local targetPos = targetHRP.Position + Vector3.new(0, 2, 0)
-         for _, part in ipairs(parts) do
-            ForceMovePart(part, targetPos, nil)
+         if targetingSelf then
+            -- Form a protective swirling shell around you instead of colliding into your torso
+            local count = math.max(#parts, 1)
+            for i, part in ipairs(parts) do
+               local ang = (nowTime * 2) + ((i - 1) * (math.pi * 2 / count))
+               local shellR = (part.Size.Magnitude * 0.5) + 6.5
+               local pos = myHrp.Position + Vector3.new(math.cos(ang) * shellR, 1.5, math.sin(ang) * shellR)
+               ForceMovePart(part, pos, nil, nil, false, myHrp)
+            end
+         else
+            local targetPos = targetHRP.Position + Vector3.new(0, 2, 0)
+            for _, part in ipairs(parts) do
+               ForceMovePart(part, targetPos, nil, nil, false, myHrp)
+            end
          end
 
       elseif mode == "Orbit" then
@@ -578,12 +669,13 @@ local function StartModeLoop()
          local count = math.max(#parts, 1)
          for i, part in ipairs(parts) do
             local pAngle = orbitAngle + ((i - 1) * (math.pi * 2 / count))
+            local r = targetingSelf and math.max(_G.EliteOrbitRadius, (part.Size.Magnitude * 0.5) + 6) or _G.EliteOrbitRadius
             local pos = targetHRP.Position + Vector3.new(
-               math.cos(pAngle) * _G.EliteOrbitRadius,
+               math.cos(pAngle) * r,
                _G.EliteOrbitHeight,
-               math.sin(pAngle) * _G.EliteOrbitRadius
+               math.sin(pAngle) * r
             )
-            ForceMovePart(part, pos, nil)
+            ForceMovePart(part, pos, nil, nil, false, myHrp)
          end
 
       elseif mode == "Vortex" then
@@ -594,11 +686,13 @@ local function StartModeLoop()
             end
             local slot = PartRegistry[part]
             local cycle = (nowTime * 0.45 + (slot * 0.13)) % 1
-            local r = math.max(_G.EliteOrbitRadius, 6) * (1 - cycle * 0.85)
+            local minR = targetingSelf and ((part.Size.Magnitude * 0.5) + 5.5) or 2.5
+            local outerR = math.max(_G.EliteOrbitRadius, minR + 4)
+            local r = outerR - cycle * (outerR - minR)
             local ang = (nowTime * (_G.EliteOrbitSpeed * 1.5) * (1 + cycle * 1.8)) + slot
             local yOff = (_G.EliteOrbitHeight + (1 - cycle) * 8)
             local pos = targetHRP.Position + Vector3.new(math.cos(ang) * r, yOff, math.sin(ang) * r)
-            ForceMovePart(part, pos, nil, _G.ElitePartSpeed * 1.25)
+            ForceMovePart(part, pos, nil, _G.ElitePartSpeed * 1.25, false, myHrp)
          end
 
       elseif mode == "Meteor" then
@@ -609,14 +703,17 @@ local function StartModeLoop()
             end
             local slot = PartRegistry[part]
             local cycle = (nowTime * math.max(_G.EliteOrbitSpeed * 0.15, 0.35) + (slot * 0.27)) % 1
-            local ox = math.cos(slot * 2.4) * 10
-            local oz = math.sin(slot * 2.4) * 10
+            local ringDist = targetingSelf and math.max(10, (part.Size.Magnitude * 0.5) + 7) or 10
+            local ox = math.cos(slot * 2.4) * ringDist
+            local oz = math.sin(slot * 2.4) * ringDist
             if cycle < 0.62 then
                local liftPos = targetHRP.Position + Vector3.new(ox, 42 + (slot % 5) * 4, oz)
-               ForceMovePart(part, liftPos, nil, _G.ElitePartSpeed)
+               ForceMovePart(part, liftPos, nil, _G.ElitePartSpeed, false, myHrp)
             else
-               local slamPos = targetHRP.Position + Vector3.new(ox * 0.2, -1.5, oz * 0.2)
-               ForceMovePart(part, slamPos, nil, math.max(_G.ElitePartSpeed * 2.2, 160), true)
+               local slamX = targetingSelf and ox or (ox * 0.2)
+               local slamZ = targetingSelf and oz or (oz * 0.2)
+               local slamPos = targetHRP.Position + Vector3.new(slamX, -1.5, slamZ)
+               ForceMovePart(part, slamPos, nil, math.max(_G.ElitePartSpeed * 2.2, 160), not targetingSelf, myHrp)
             end
          end
 
@@ -624,9 +721,8 @@ local function StartModeLoop()
          local tCF = targetHRP.CFrame
          local virtualCount = 100
          local autoScale = 1
-         if targetHRP == myHrp then
-            local hum = myChar:FindFirstChildOfClass("Humanoid")
-            if hum then autoScale = math.clamp(hum.HipHeight / 2, 0.5, 5) end
+         if targetingSelf then
+            if myHum then autoScale = math.clamp(myHum.HipHeight / 2, 0.5, 5) end
          end
          local totalScale = autoScale * _G.EliteShapeScale
          local masterOffset = CFrame.new(_G.EliteShapeX, _G.EliteShapeY, _G.EliteShapeZ)
@@ -642,7 +738,7 @@ local function StartModeLoop()
             end
             local idx = PartRegistry[part]
             local pos, rot = ComputeShapeTarget(idx, virtualCount, totalScale, tCF, masterOffset, part.Size.Magnitude, nowTime)
-            ForceMovePart(part, pos, rot)
+            ForceMovePart(part, pos, rot, nil, false, myHrp)
          end
       end
    end)
@@ -704,10 +800,14 @@ local function BlastControlledParts()
    local myHrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
    local aimDir = (cam and cam.CFrame.LookVector) or (myHrp and myHrp.CFrame.LookVector) or Vector3.new(0, 0, -1)
 
-   SetActiveMode(nil)
+   -- Release constraints cleanly with a 0.5s grace period before restoring collisions/touch
+   if activeModeConn then
+      activeModeConn:Disconnect()
+      activeModeConn = nil
+   end
 
    for _, part in ipairs(launchedParts) do
-      ReleaseSinglePart(part, false)
+      ReleaseSinglePart(part, false, 0.5)
       local dir
       if victimHrp then
          local d = (victimHrp.Position + Vector3.new(0, 1.5, 0)) - part.Position
@@ -717,9 +817,27 @@ local function BlastControlledParts()
       end
       part.AssemblyLinearVelocity = dir * _G.EliteBlastPower
    end
+
+   -- Sync toggles back to OFF without calling CleanupAllControlledParts(true)
+   isSyncingToggles = true
+   _activeMode = nil
+   _G.EliteSwarmEnabled = false
+   _G.EliteOrbitEnabled = false
+   _G.EliteVortexEnabled = false
+   _G.EliteMeteorEnabled = false
+   _G.EliteShapeEnabled = false
+   for _, toggleObj in pairs(ModeToggles) do
+      if toggleObj and toggleObj.Set then
+         pcall(toggleObj.Set, toggleObj, false)
+      end
+   end
+   UpdateQuickHudVisuals()
+   table.clear(PartRegistry)
+   NextAvailableSlot = 1
+   isSyncingToggles = false
+
    Log(string.format("Blasted %d parts (%d SPS)!", #launchedParts, _G.EliteBlastPower), "success")
 end
-
 -- PC Keybind [F] for Blast
 table.insert(globalConns, UIS.InputBegan:Connect(function(input, gpe)
    if gpe or UIS:GetFocusedTextBox() then return end
